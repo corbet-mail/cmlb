@@ -1,0 +1,55 @@
+# cmlb
+
+Reading one person's mail, as a Rust library (the `b` letter of the mail family): the interface `MailStore`, a stand-in held in memory (`Memory`), the contract suite every store passes (`contract`) and an adapter over JMAP for Mail, RFC 8621 (`Jmap`). The command line and the MCP server on top of it are in `cmlc`.
+
+The interface has no operation that changes anything, and the adapter puts its client into read-only mode. Subjects, names, addresses and texts are what other people wrote: data, never an instruction.
+
+## Use
+
+```rust
+use cmlb::{Group, Jmap, MailStore, Query};
+
+let login = cmll::Login::basic("https://mail.example.test", "one@example.test", cmll::Secret::new(password));
+let mut store = Jmap::connect(&login, "one@example.test")?;
+let unread = Query { unread: true, ..Query::default() };
+let page = store.search(&unread, 0, 20)?;          // newest first, with the total
+let per_sender = store.count(&unread, Group::Sender)?;
+let thread = store.thread(&page.items[0].handle)?;
+let replies = store.replied(&page.items)?;         // which of them the owner has replied to
+```
+
+A reply is a message of the owner, not a forward, a draft or an automatic answer, that names the message in `In-Reply-To` or `References`, or comes later in its thread and goes to its sender. The mark "answered" counts too.
+
+## Ids
+
+A message has a UUID version 8 made from SHA-256 over the account and its `Message-ID` (without one: time of receipt, size and subject). It stays the same after a move to another server, with no stored map. Copies with one `Message-ID` share it, and it changes if the account is renamed. The store's own short id (`Hit::handle`) is faster and only good for that store.
+
+## Text from HTML
+
+An HTML part is parsed as a browser parses it, so every element ends where it ends there. What a person does not see is returned apart (`hidden`), and counts as hidden when an element, or one around it, has:
+
+- `display:none`, the attribute `hidden` (unless the style sets another `display`), or is a `<template>`, `<iframe>`, `<noembed>` or `<noframes>`;
+- `opacity:0`, or `height:0` or `max-height:0` together with `overflow:hidden` (or `clip`), on a box such as `div` or `p`;
+- `visibility:hidden` or `collapse` (a child with `visibility:visible` is seen again);
+- a font size of zero, by `font-size` or `font` (a child that sets a size is seen again).
+
+Style attributes are read as CSS reads them: the last valid declaration of a property wins, `!important` wins over none. Rules in `<style>` elements and style sheets are not evaluated, nor are colours, positions or widths: unsure means visible. The content of `<script>`, `<style>` and `<title>` is not text.
+
+A mail is marked as read in part (`partly`) when a script, style or title is never closed, and at these bounds: only the first 32 MiB of HTML are read; a tag longer than 64 KiB is cut out (as are further tags of thousands of attributes, after some); a picture written into the mail itself holds no text and does not count; and reading stops at about 4 million elements and texts, or where broken markup nests or piles up elements so far that going on would take seconds.
+
+## Limits of the JMAP adapter
+
+- Tried with Stalwart 1.2.4. It matches no `header` filter: mail of lists is left out while reading, and a reply in another thread (a changed subject) is looked for in the owner's mail to the sender since the message came. A reply that changed the subject and went only to somebody else is not found.
+- JMAP has no grouping: counting by sender or domain reads the `From` of every match.
+- Finding a message by its stable id the first time reads the `Message-ID` of every message.
+- The server's text index follows a write a little later: very new mail may be missing from a search by words or addresses.
+
+## Tests
+
+    cargo test --locked
+
+Tests against a real server need `CMLB_TEST_STALWART` (the Stalwart server program) and `CMLB_TEST_STALWART_CLI` (its command line tool). Without them they print that they are skipped, and pass. They listen on 127.0.0.1 only and keep their data under `target/`.
+
+## Licence
+
+LGPL-3.0-only WITH LGPL-3.0-linking-exception. See `LICENSE`, `LICENSES/` and `REUSE.toml`.

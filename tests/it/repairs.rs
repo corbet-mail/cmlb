@@ -1,0 +1,409 @@
+// SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+// SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+//! What the adapter must get right on a real server: cut texts, folders that look alike or appear later,
+//! trash and its subfolders, senders that are not one address, replies, months of a zone, changing pages.
+
+use crate::stalwart::{Server, found, indexed, tools, until};
+use cmlb::contract::OWNER;
+use cmlb::*;
+use cmll::{AccountId, Client, Set, mail};
+use serde_json::{Map, json};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Puts messages on the server as they are written.
+struct Fill<'a> {
+    client: &'a Client,
+    account: AccountId,
+}
+
+impl Fill<'_> {
+    fn folder(&self, name: &str, parent: Option<&str>) -> String {
+        let mut change = Set::default();
+        change
+            .create
+            .insert("f".into(), json!({"name": name, "parentId": parent}));
+        let made = self.client.set(&self.account, "Mailbox", change).unwrap();
+        assert!(made.complete(), "{:?}", made.not_created);
+        let all = mail::folders(self.client, &self.account).unwrap();
+        let found = all
+            .list
+            .iter()
+            .find(|f| f.name == name && f.parent.as_deref() == parent);
+        found.unwrap().id.clone()
+    }
+
+    /// `head` are header lines; a `Message-ID` is made from the key.
+    fn put(&self, folder: &str, key: &str, at: &str, head: &str, body: &str) {
+        let mut raw = whole_mail(key, head);
+        raw.extend(b"Content-Type: text/plain; charset=utf-8\r\n\r\n");
+        raw.extend(body.as_bytes());
+        raw.extend(b"\r\n");
+        self.put_raw(folder, at, &raw);
+    }
+
+    fn put_raw(&self, folder: &str, at: &str, raw: &[u8]) {
+        let blob = self
+            .client
+            .upload(&self.account, "message/rfc822", raw)
+            .unwrap();
+        let mut one = Map::new();
+        one.insert(
+            "m".into(),
+            json!({"blobId": blob, "mailboxIds": {folder: true}, "receivedAt": at,
+                "keywords": {"$seen": true}}),
+        );
+        let done = mail::import(self.client, &self.account, one).unwrap();
+        assert!(done.complete(), "{:?}", done.not_created);
+    }
+}
+
+fn whole_mail(key: &str, head: &str) -> Vec<u8> {
+    format!("Message-ID: <{key}@mail.test>\r\n{head}\r\nMIME-Version: 1.0\r\n").into_bytes()
+}
+
+#[test]
+fn jmap_says_what_it_does_not_cover() {
+    let Some(t) = tools("jmap_says_what_it_does_not_cover") else {
+        return;
+    };
+    let server = Server::start(&t, "");
+    let client = server.client("one");
+    let fill = Fill {
+        client: &client,
+        account: client.account(OWNER).unwrap(),
+    };
+    let folders = mail::folders(&client, &fill.account).unwrap();
+    let role = |r: &str| folders.by_role(r).unwrap().id.clone();
+    let (inbox, sent, trash) = (role("inbox"), role("sent"), role("trash"));
+    let mut store = Jmap::connect(&server.login("one"), OWNER).unwrap();
+    let q = Query::default;
+    let listed = store.folders().unwrap().len();
+
+    // folders made after the first question, two that would read alike, one below the trash
+    let a = fill.folder("A", None);
+    let nested = fill.folder("B", Some(&a));
+    let slashed = fill.folder("A/B", None);
+    let old = fill.folder("Old", Some(&trash));
+    let from = |who: &str| format!("From: {who}\r\nTo: {OWNER}\r\nSubject: x");
+    fill.put(
+        &nested,
+        "n1",
+        "2026-04-30T23:00:00Z",
+        &from("a@x.test"),
+        "one",
+    );
+    fill.put(
+        &slashed,
+        "s1",
+        "2026-05-02T09:00:00Z",
+        &from("b@x.test, c@y.test"),
+        "two",
+    );
+    fill.put(
+        &old,
+        "o1",
+        "2026-05-03T09:00:00Z",
+        &from("a@x.test"),
+        "three",
+    );
+    fill.put(
+        &inbox,
+        "nofrom",
+        "2026-05-04T09:00:00Z",
+        "Subject: none",
+        "four",
+    );
+    fill.put(
+        &inbox,
+        "broken",
+        "2026-05-05T09:00:00Z",
+        "From: broken at nowhere",
+        "five",
+    );
+
+    assert_eq!(store.folders().unwrap().len(), listed + 4);
+    let counted = store.count(&q(), Group::Folder).unwrap();
+    assert_eq!(counted.total, 4, "without what lies below the trash");
+    let of = |name: &str| counted.groups.iter().find(|g| g.0 == name).map(|g| g.1);
+    assert_eq!(
+        (of("A/B"), of("A\\/B")),
+        (Some(1), Some(1)),
+        "{:?}",
+        counted.groups
+    );
+    for (folder, subject) in [("A/B", "n1"), ("a\\/b", "s1")] {
+        let query = Query {
+            folder: Some(folder.into()),
+            ..q()
+        };
+        let found = store.search(&query, 0, 5).unwrap();
+        assert_eq!(
+            found.items[0].message.message_id.as_deref(),
+            Some(&*format!("{subject}@mail.test"))
+        );
+    }
+    let everywhere = Query {
+        everywhere: true,
+        ..q()
+    };
+    assert_eq!(store.search(&q(), 0, 9).unwrap().total, 4);
+    assert_eq!(store.search(&everywhere, 0, 9).unwrap().total, 5);
+
+    let senders = store.count(&q(), Group::Sender).unwrap();
+    let keys: Vec<&str> = senders.groups.iter().map(|g| g.0.as_str()).collect();
+    assert_eq!(senders.total, 4);
+    assert_eq!(
+        keys,
+        [
+            "(no From)",
+            "(unreadable From)",
+            "a@x.test",
+            "b@x.test",
+            "c@y.test"
+        ]
+    );
+
+    let zoned = Query {
+        zone: Some(TimeZone::get("Europe/Zurich").unwrap()),
+        ..q()
+    };
+    let months = store.count(&zoned, Group::Month).unwrap();
+    assert_eq!(months.groups, [("2026-05".to_owned(), 4)]);
+    assert_eq!(store.count(&q(), Group::Month).unwrap().groups.len(), 2);
+
+    // a second page after the mail changed has another state
+    let first = store.search(&q(), 0, 2).unwrap();
+    assert_eq!(store.search(&q(), 2, 2).unwrap().state, first.state);
+    let long = format!(
+        "{}Will you pay?",
+        "a line of filler text\r\n".repeat(12_000)
+    );
+    fill.put(
+        &inbox,
+        "long",
+        "2026-05-06T09:00:00Z",
+        &from("l@x.test"),
+        &long,
+    );
+    assert_ne!(store.search(&q(), 2, 2).unwrap().state, first.state);
+
+    // a long text: cut in a list, whole on its own
+    let hit = store.search(&q(), 0, 1).unwrap().items.remove(0);
+    let part = store.texts(std::slice::from_ref(&hit.handle)).unwrap()[0]
+        .clone()
+        .unwrap();
+    assert!(part.cut && !part.text.contains("Will you pay?"));
+    let whole = store.full_text(&hit.handle).unwrap().unwrap();
+    assert!(!whole.cut && whole.text.trim_end().ends_with("Will you pay?"));
+
+    // replies: a forward and a later mail to someone else in the thread are none; one by References is
+    let mine = |to: &str, subject: &str, refs: &str| {
+        format!("From: {OWNER}\r\nTo: {to}\r\nSubject: {subject}\r\nReferences: <{refs}@mail.test>")
+    };
+    let ask = |key: &str, at: &str| {
+        fill.put(
+            &inbox,
+            key,
+            at,
+            &format!("From: {key}@z.test\r\nSubject: {key}"),
+            "Well?",
+        );
+    };
+    ask("forwarded", "2026-05-07T09:00:00Z");
+    fill.put(
+        &sent,
+        "f",
+        "2026-05-08T09:00:00Z",
+        &mine("third@z.test", "Fwd: forwarded", "forwarded"),
+        "see",
+    );
+    ask("aside", "2026-05-07T10:00:00Z");
+    fill.put(
+        &sent,
+        "g",
+        "2026-05-08T10:00:00Z",
+        &mine("third@z.test", "Re: aside", "other"),
+        "see",
+    );
+    ask("renamed", "2026-05-07T11:00:00Z");
+    // filed away, not in the sent folder
+    fill.put(
+        &a,
+        "h",
+        "2026-05-08T11:00:00Z",
+        &mine("renamed@z.test", "a new subject", "renamed"),
+        "yes",
+    );
+    // an automatic answer is none
+    ask("away", "2026-05-07T12:00:00Z");
+    fill.put(
+        &sent,
+        "i",
+        "2026-05-07T12:00:01Z",
+        &format!(
+            "{}\r\nAuto-Submitted: auto-replied",
+            mine("away@z.test", "Re: away", "away")
+        ),
+        "I am away",
+    );
+    for who in ["forwarded", "aside", "renamed", "away"] {
+        indexed(
+            &client,
+            &fill.account,
+            json!({"from": format!("{who}@z.test")}),
+            1,
+        );
+    }
+    indexed(&client, &fill.account, json!({"to": "renamed@z.test"}), 1);
+    indexed(&client, &fill.account, json!({"to": "away@z.test"}), 1);
+    let asked: Vec<Hit> = ["forwarded", "aside", "renamed", "away"]
+        .iter()
+        .map(|who| {
+            let query = Query {
+                from: Some(format!("{who}@z.test")),
+                ..q()
+            };
+            store.search(&query, 0, 1).unwrap().items.remove(0)
+        })
+        .collect();
+    assert_eq!(
+        store.replied(&asked).unwrap().replied,
+        [false, false, true, false]
+    );
+}
+
+#[test]
+fn a_text_with_a_broken_character_set_is_said_to_be_partly_read() {
+    let Some(t) = tools("a_text_with_a_broken_character_set_is_said_to_be_partly_read") else {
+        return;
+    };
+    let server = Server::start(&t, "");
+    let client = server.client("one");
+    let fill = Fill {
+        client: &client,
+        account: client.account(OWNER).unwrap(),
+    };
+    let folders = mail::folders(&client, &fill.account).unwrap();
+    let inbox = folders.by_role("inbox").unwrap().id.clone();
+    let broken = |key: &str, charset: &str, body: &[u8]| {
+        let mut raw = whole_mail(key, "From: a@x.test\r\nSubject: x");
+        raw.extend(format!("Content-Type: text/plain; charset={charset}\r\n\r\n").into_bytes());
+        raw.extend_from_slice(body);
+        fill.put_raw(&inbox, "2026-05-01T09:00:00Z", &raw);
+    };
+    broken("unknown", "no-such-charset", b"Will you pay? \xe9\xff\r\n");
+    broken("bad", "utf-8", b"Will you come? \xe9\xff\r\n");
+    let mut store = Jmap::connect(&server.login("one"), OWNER).unwrap();
+    until("both stored", || {
+        store.search(&Query::default(), 0, 9).unwrap().total == 2
+    });
+    for hit in store.search(&Query::default(), 0, 9).unwrap().items {
+        let text = store.full_text(&hit.handle).unwrap().unwrap();
+        println!("{:?}: {text:?}", hit.message.message_id);
+        assert!(
+            text.garbled && text.text.starts_with("Will you"),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn mail_that_arrives_while_count_reads_is_said() {
+    let Some(t) = tools("mail_that_arrives_while_count_reads_is_said") else {
+        return;
+    };
+    // small answers, so that a count takes many requests
+    let server = Server::start(&t, r#"{"maxGetResults":10,"maxQueryResults":10}"#);
+    let client = server.client("one");
+    let account = client.account(OWNER).unwrap();
+    let folders = mail::folders(&client, &account).unwrap();
+    let inbox = folders.by_role("inbox").unwrap().id.clone();
+    let put = |client: &Client, n: usize| {
+        let fill = Fill {
+            client,
+            account: client.account(OWNER).unwrap(),
+        };
+        let head = "From: a@x.test\r\nSubject: x";
+        fill.put(
+            &inbox,
+            &format!("c{n}"),
+            "2026-05-01T09:00:00Z",
+            head,
+            "one",
+        );
+    };
+    for n in 0..300 {
+        put(&client, n);
+    }
+    let mut store = Jmap::connect(&server.login("one"), OWNER).unwrap();
+    let stop = AtomicBool::new(false);
+    let written = AtomicUsize::new(0);
+    let during = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let writer = server.client("one");
+            // bounded, should the count fail and never say stop
+            for n in 300..3000 {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                put(&writer, n);
+                written.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        until("mail arrives", || written.load(Ordering::SeqCst) > 0);
+        // A count reads again when the mail changed under it, so one whose second reading was quiet
+        // rightly says nothing: counted again until one met arriving mail both times. Every answer
+        // holds together.
+        let mut last = Counted::default();
+        until("a count says that mail arrived", || {
+            last = store.count(&Query::default(), Group::Sender).unwrap();
+            assert!(last.total >= 300, "{last:?}");
+            assert_eq!(last.groups, [("a@x.test".to_owned(), last.total)]);
+            last.changed
+        });
+        stop.store(true, Ordering::SeqCst);
+        last
+    });
+    let all = 300 + written.load(Ordering::SeqCst);
+    println!("counted {} while 300 became {all}", during.total);
+    assert!(during.total <= all, "{during:?}");
+    assert_eq!(found(&client, &account, &json!(null)), all);
+    let after = store.count(&Query::default(), Group::Sender).unwrap();
+    assert!(!after.changed);
+    assert_eq!(after.total, all);
+
+    // more of the owner's mail to one sender than a page holds: the reply under another subject is the
+    // oldest of it, and naming the mail asked about is what makes it one
+    let fill = Fill {
+        client: &client,
+        account: client.account(OWNER).unwrap(),
+    };
+    let sent = folders.by_role("sent").unwrap().id.clone();
+    for n in 0..15 {
+        let named = if n == 0 { "c0" } else { "nothing" };
+        let head = format!(
+            "From: {OWNER}\r\nTo: a@x.test\r\nSubject: other {n}\r\nReferences: <{named}@mail.test>"
+        );
+        let at = format!("2026-05-02T09:{n:02}:00Z");
+        fill.put(&sent, &format!("o{n}"), &at, &head, "yes");
+    }
+    indexed(&client, &account, json!({"to": "a@x.test"}), 15);
+    let inbox_only = Query {
+        folder: Some("inbox".into()),
+        ..Query::default()
+    };
+    let mut first = None;
+    let mut at = 0;
+    while first.is_none() {
+        let page = store.search(&inbox_only, at, 10).unwrap();
+        assert!(!page.items.is_empty());
+        at += page.items.len();
+        first = page
+            .items
+            .into_iter()
+            .find(|h| h.message.message_id.as_deref() == Some("c0@mail.test"));
+    }
+    let replies = store.replied(&[first.unwrap()]).unwrap();
+    assert_eq!(replies.replied, [true]);
+}

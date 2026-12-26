@@ -1,0 +1,17 @@
+schema = 1
+project = "cmlb"
+
+[render]
+render_schema = 3
+
+# Formatting, Clippy with warnings denied and the tests of the mail store library.
+[checks.test]
+kind = "cargo"
+actions = ["fmt", "clippy", "test"]
+
+[jobs.verify]
+scheduler = "forgejo"
+runs_on = "linux"
+checks = ["test"]
+workflow = "ci"
+command = ["ccid:run-declared-checks"]
