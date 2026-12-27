@@ -742,7 +742,8 @@ impl MailStore for Jmap {
             }
         };
 
-        let mut seen: HashSet<String> = hits.iter().map(|h| h.handle.clone()).collect();
+        // not the hits themselves: a reply may be among them, and a hit does not carry what it answers
+        let mut seen = HashSet::new();
         let threads: Vec<&str> = by_thread
             .keys()
             .copied()
@@ -843,6 +844,11 @@ impl MailStore for Jmap {
                 .collect()
         };
         let (sent, drafts) = (ids(FolderRole::Sent), ids(FolderRole::Drafts));
+        let sent_folders: Vec<_> = tree
+            .iter()
+            .filter(|(_, f)| f.role.as_ref().and_then(|r| r.known()) == Some(&FolderRole::Sent))
+            .map(|(_, f)| f.id)
+            .collect();
         let marked = |h: &Hit| {
             h.message
                 .flags
@@ -880,7 +886,17 @@ impl MailStore for Jmap {
             owner,
         };
 
-        let mut seen: HashSet<String> = hits.iter().map(|h| h.handle.clone()).collect();
+        // A reply may be among the hits, and a hit does not carry what it answers: those the owner may have
+        // written are read again. The others cannot be the owner's reply.
+        let mut seen: HashSet<String> = hits
+            .iter()
+            .filter(|h| {
+                let m = &h.message;
+                !m.folders.iter().any(|f| sent_folders.contains(f))
+                    && !m.from.iter().any(|c| address_of(c) == judge.owner)
+            })
+            .map(|h| h.handle.clone())
+            .collect();
         // the threads of the mails not yet answered: where the server puts most replies
         let open: BTreeSet<&str> = hits
             .iter()
@@ -1020,11 +1036,7 @@ impl Jmap {
                 .iter()
                 .enumerate()
                 .map(|(i, some)| {
-                    Call::new(
-                        "Thread/get",
-                        self.args(json!({"ids": some})),
-                        i.to_string(),
-                    )
+                    Call::new("Thread/get", self.args(json!({"ids": some})), i.to_string())
                 })
                 .collect();
             for answer in self.call(&calls)? {
