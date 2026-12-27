@@ -599,6 +599,8 @@ impl MailStore for Jmap {
         // no limit asked; should the answer be more than the client takes, the beginning, marked as cut
         let mut found = match self.bodies(std::slice::from_ref(&handle), None) {
             Ok(found) => found,
+            // a refused token is refused at any size: the caller renews it
+            Err(e) if e.is_refused() => return Err(e),
             Err(_) => self.bodies(std::slice::from_ref(&handle), Some(BODY_BYTES))?,
         };
         found
