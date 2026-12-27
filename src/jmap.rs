@@ -51,6 +51,12 @@ fn failed(e: cmll::Error) -> Error {
     Error(e.to_string())
 }
 
+/// Whether the server refused the sign-in itself (401), so that a caller with a token can renew it.
+/// Compared by the sentence, which is all that [`Error`] keeps of the client's error.
+pub fn refused(e: &Error) -> bool {
+    e.0 == cmll::Error::Unauthorized { status: 401 }.to_string()
+}
+
 pub struct Jmap {
     client: Client,
     account: AccountId,

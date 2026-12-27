@@ -19,7 +19,7 @@ pub use cml::noun::{
     Attachment, Automatic, Correspondent, Flag, Folder, FolderRole, ListMark, Message,
 };
 pub use jiff::tz::TimeZone;
-pub use jmap::Jmap;
+pub use jmap::{Jmap, refused};
 pub use memory::{Memory, Stored, discarded};
 pub use text::html_to_text;
 

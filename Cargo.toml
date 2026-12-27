@@ -9,8 +9,8 @@ publish = false
 
 [dependencies]
 # Paths for now: builds here may not fetch.
-cml = { path = "../../../roots/fourth-cml" }
-cmll = { git = "https://git.corbet.ch/corbet-mail/cmll.git", rev = "6e0f95521414d2010f9ed875052c34a35addaee5" }
+cml = { git = "https://git.corbet.ch/corbet-mail/cml.git", rev = "8b72bf5da172df3d0c3bc96b356110cbbf2ab6e5" }
+cmll = { git = "https://git.corbet.ch/corbet-mail/cmll.git", rev = "4c554a55d944c9ae1801dbb67e089aa0adf92f19" }
 serde_json = "1"
 sha2 = "0.11"
 html5ever = "0.40"
