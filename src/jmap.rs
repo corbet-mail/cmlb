@@ -5,7 +5,7 @@
 //! sorts and counts; a search is one request. JMAP has no grouping: counting by sender or domain reads the
 //! `From` of every matching message, several thousand per request.
 
-use crate::memory::{discarded, is_folder, ordered};
+use crate::memory::{discarded, is_folder};
 use crate::text::read_html;
 use crate::*;
 use cml::convention::id::Id;
@@ -150,7 +150,7 @@ impl Jmap {
                 .map(|(i, _)| i)
                 .collect();
             match ids.as_slice() {
-                [] => return Err(Error::from("there is no such folder")),
+                [] => return Err(no_folder(tree.iter().map(|(_, f)| f))),
                 [one] => all.push(json!({"inMailbox": one})),
                 many => all.push(json!({"operator": "OR",
                     "conditions": many.iter().map(|i| json!({"inMailbox": i})).collect::<Vec<_>>()})),
@@ -161,11 +161,21 @@ impl Jmap {
         if let Some(t) = &q.text {
             all.push(json!({"text": t}));
         }
-        if let Some(f) = &q.from {
-            all.push(json!({"from": f}));
-        }
-        if let Some(t) = &q.to {
-            all.push(json!({"operator": "OR", "conditions": [{"to": t}, {"cc": t}, {"bcc": t}]}));
+        // any of the people, in any of the headers named
+        for (people, headers) in [
+            (&q.from, &["from"][..]),
+            (&q.to, &["to", "cc", "bcc"]),
+            (&q.with, &["from", "to", "cc", "bcc"]),
+        ] {
+            let mut any: Vec<Value> = people
+                .iter()
+                .flat_map(|who| headers.iter().map(move |h| json!({ *h: who })))
+                .collect();
+            match any.len() {
+                0 => {}
+                1 => all.push(any.swap_remove(0)),
+                _ => all.push(json!({"operator": "OR", "conditions": any})),
+            }
         }
         if let Some(t) = q.after {
             all.push(json!({"after": utc(t)}));
@@ -395,7 +405,7 @@ impl Jmap {
                 }
             },
         )?;
-        let found = found.ok_or_else(|| Error::from("there is no such message"))?;
+        let found = found.ok_or_else(|| Error::from(NO_MESSAGE))?;
         self.known.insert(key.to_owned(), found.clone());
         Ok(found)
     }
@@ -496,8 +506,8 @@ impl MailStore for Jmap {
         self.renew();
         let filter = self.filter(query)?;
         let limit = limit.min(self.page_size());
-        if query.no_lists {
-            return self.search_without_lists(&filter, offset, limit);
+        if let Some(only) = query.lists {
+            return self.search_by_reading(&filter, only, offset, limit);
         }
         let back = json!({"resultOf": "q", "name": "Email/query", "path": "/ids"});
         let answers = self.call(&[
@@ -523,18 +533,15 @@ impl MailStore for Jmap {
             state: state_of(&answers[0]),
             changed: false,
             undated: 0,
+            looked_at: 0,
         })
     }
 
     fn count(&mut self, query: &Query, by: Group) -> Result<Counted> {
         self.renew();
         let filter = self.filter(query)?;
-        // what the server cannot do is done while reading the few properties needed
-        let reading = query.no_lists || matches!(by, Group::Sender | Group::Domain);
-        let (mut counted, changed) = steady(|| match reading {
-            true => self.count_by_reading(query, &filter, by),
-            false => self.count_by_asking(query, &filter, by),
-        })?;
+        // JMAP has no grouping, and a group also says how many are unread, answered and of lists
+        let (mut counted, changed) = steady(|| self.count_by_reading(query, &filter, by))?;
         counted.changed = changed;
         Ok(counted)
     }
@@ -545,7 +552,7 @@ impl MailStore for Jmap {
         let answers = self.call(&[self.get_call(json!([handle]), PROPERTIES, "g")])?;
         self.hits(&answers[0]["list"])?
             .pop()
-            .ok_or_else(|| Error::from("there is no such message"))
+            .ok_or_else(|| Error::from(NO_MESSAGE))
     }
 
     fn thread(&mut self, key: &str) -> Result<Vec<Hit>> {
@@ -565,12 +572,135 @@ impl MailStore for Jmap {
         ])?;
         let mut all = self.hits(&answers[2]["list"])?;
         if all.is_empty() {
-            return Err(Error::from("there is no such message"));
+            return Err(Error::from(NO_MESSAGE));
         }
         all.sort_by(|a, b| {
             (a.message.received_at, &a.handle).cmp(&(b.message.received_at, &b.handle))
         });
         Ok(all)
+    }
+
+    fn thread_by_id(&mut self, thread: &str) -> Result<Vec<Hit>> {
+        self.renew();
+        let answers = self.call(&[
+            Call::new("Thread/get", self.args(json!({"ids": [thread]})), "t"),
+            self.get_call(
+                json!({"resultOf": "t", "name": "Thread/get", "path": "/list/*/emailIds"}),
+                PROPERTIES,
+                "g",
+            ),
+        ])?;
+        let mut all = self.hits(&answers[1]["list"])?;
+        if all.is_empty() {
+            return Err(Error::from(NO_THREAD));
+        }
+        all.sort_by(|a, b| {
+            (a.message.received_at, &a.handle).cmp(&(b.message.received_at, &b.handle))
+        });
+        Ok(all)
+    }
+
+    fn answered_by_others(&mut self, hits: &[Hit]) -> Result<Vec<bool>> {
+        self.renew();
+        let drafts: Vec<String> = self
+            .tree()?
+            .iter()
+            .filter(|(_, f)| f.role.as_ref().and_then(|r| r.known()) == Some(&FolderRole::Drafts))
+            .map(|(i, _)| i.clone())
+            .collect();
+        let owner = self.name.to_lowercase();
+        let mut answered = vec![false; hits.len()];
+        let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut by_thread: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (n, h) in hits.iter().enumerate() {
+            if let Some(id) = &h.message.message_id {
+                by_id.entry(id).or_default().push(n);
+            }
+            if !h.thread.is_empty() {
+                by_thread.entry(&h.thread).or_default().push(n);
+            }
+        }
+        let judge = |v: &Value, answered: &mut [bool]| {
+            let from: Vec<String> = v["from"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a["email"].as_str())
+                .map(str::to_lowercase)
+                .collect();
+            let automatic = v[AUTO]
+                .as_str()
+                .is_some_and(|s| s.trim().to_ascii_lowercase().starts_with("auto-replied"));
+            if from.contains(&owner)
+                || drafts.iter().any(|d| v["mailboxIds"][d] == true)
+                || v["keywords"]["$draft"] == true
+                || automatic
+            {
+                return;
+            }
+            let named = ["inReplyTo", "references"]
+                .iter()
+                .flat_map(|k| v[*k].as_array().into_iter().flatten())
+                .filter_map(Value::as_str);
+            for id in named {
+                for &n in by_id.get(id).into_iter().flatten() {
+                    answered[n] = true;
+                }
+            }
+            let Ok(at) = Instant::parse(v["receivedAt"].as_str().unwrap_or_default()) else {
+                return;
+            };
+            let thread = v["threadId"].as_str().unwrap_or_default();
+            for &n in by_thread.get(thread).into_iter().flatten() {
+                let m = &hits[n].message;
+                answered[n] |= at > m.received_at
+                    && m.to
+                        .iter()
+                        .chain(&m.cc)
+                        .chain(&m.bcc)
+                        .any(|c| from.contains(&address_of(c)));
+            }
+        };
+
+        let threads: Vec<&str> = by_thread
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.read_threads(&threads, |v| judge(v, &mut answered))?;
+
+        // an answer under another subject is in another thread: what each recipient of a mail still open
+        // has sent since is read for its references
+        let mut recipients: BTreeMap<String, Instant> = BTreeMap::new();
+        for (h, _) in hits.iter().zip(&answered).filter(|(_, done)| !**done) {
+            let m = &h.message;
+            if m.message_id.is_none() {
+                continue;
+            }
+            for who in
+                m.to.iter()
+                    .chain(&m.cc)
+                    .chain(&m.bcc)
+                    .take(20)
+                    .map(address_of)
+            {
+                if who.contains('@') && who != owner {
+                    let since = recipients.entry(who).or_insert(m.received_at);
+                    *since = (*since).min(m.received_at);
+                }
+            }
+        }
+        let filters: Vec<Value> = recipients
+            .into_iter()
+            .map(|(who, since)| {
+                // a day of room for a clock that is off
+                let since = Instant::from_unix_ms(since.unix_ms() - 86_400_000).unwrap_or(since);
+                json!({"operator": "AND", "conditions": [{"from": who}, {"after": utc(since)}]})
+            })
+            .collect();
+        self.read_matching(&filters, |v| judge(v, &mut answered))?;
+        Ok(answered)
     }
 
     fn texts(&mut self, handles: &[String]) -> Result<Vec<Option<Text>>> {
@@ -589,7 +719,7 @@ impl MailStore for Jmap {
                     .get(h)
                     .cloned()
                     .map(Some)
-                    .ok_or_else(|| Error::from("there is no such message"))
+                    .ok_or_else(|| Error::from(NO_MESSAGE))
             })
             .collect()
     }
@@ -606,7 +736,7 @@ impl MailStore for Jmap {
         found
             .remove(&handle)
             .map(Some)
-            .ok_or_else(|| Error::from("there is no such message"))
+            .ok_or_else(|| Error::from(NO_MESSAGE))
     }
 
     fn replied(&mut self, hits: &[Hit]) -> Result<Replies> {
@@ -664,29 +794,7 @@ impl MailStore for Jmap {
             .map(|(h, _)| h.thread.as_str())
             .collect();
         let open: Vec<&str> = open.into_iter().collect();
-        for some in open.chunks(self.page_size()) {
-            let threads = self.args(json!({"ids": some}));
-            let answers = self.call(&[Call::new("Thread/get", threads, "t")])?;
-            let ids: Vec<&str> = answers[0]["list"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .flat_map(|t| t["emailIds"].as_array().into_iter().flatten())
-                .filter_map(Value::as_str)
-                .collect();
-            let calls: Vec<Call> = ids
-                .chunks(self.page_size())
-                .enumerate()
-                .map(|(i, ids)| self.get_call(json!(ids), REPLY_PROPERTIES, &i.to_string()))
-                .collect();
-            for calls in calls.chunks(self.client.limits().max_calls_in_request) {
-                for answer in self.call(calls)? {
-                    for v in answer["list"].as_array().into_iter().flatten() {
-                        judge.read(v, &mut replied);
-                    }
-                }
-            }
-        }
+        self.read_threads(&open, |v| judge.read(v, &mut replied))?;
 
         // a reply under another subject is in another thread, and the server searches no header: the
         // owner's mail to the sender, since the mail came, is read for its references
@@ -715,27 +823,7 @@ impl MailStore for Jmap {
                 ]})
             })
             .collect();
-        let size = self.page_size();
-        let pairs = (self.client.limits().max_calls_in_request / 2).max(1);
-        for some in filters.chunks(pairs) {
-            let mut calls = Vec::new();
-            for (i, filter) in some.iter().enumerate() {
-                let query = format!("q{i}");
-                calls.push(self.query_call(filter, 0, size, false, &query));
-                let back = json!({"resultOf": query, "name": "Email/query", "path": "/ids"});
-                calls.push(self.get_call(back, REPLY_PROPERTIES, &format!("g{i}")));
-            }
-            for (filter, pair) in some.iter().zip(self.call(&calls)?.chunks(2)) {
-                let got = pair[1]["list"].as_array().map_or(0, Vec::len);
-                if (pair[0]["total"].as_u64().unwrap_or(0) as usize) > got {
-                    self.scan(filter, REPLY_PROPERTIES, |v| judge.read(v, &mut replied))?;
-                    continue;
-                }
-                for v in pair[1]["list"].as_array().into_iter().flatten() {
-                    judge.read(v, &mut replied);
-                }
-            }
-        }
+        self.read_matching(&filters, |v| judge.read(v, &mut replied))?;
         Ok(Replies {
             replied,
             marks_only,
@@ -818,6 +906,64 @@ impl Judge<'_> {
 }
 
 impl Jmap {
+    /// Every message of these threads, with what tells a reply.
+    fn read_threads(&mut self, threads: &[&str], mut each: impl FnMut(&Value)) -> Result<()> {
+        for some in threads.chunks(self.page_size()) {
+            let args = self.args(json!({"ids": some}));
+            let answers = self.call(&[Call::new("Thread/get", args, "t")])?;
+            let ids: Vec<&str> = answers[0]["list"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|t| t["emailIds"].as_array().into_iter().flatten())
+                .filter_map(Value::as_str)
+                .collect();
+            let calls: Vec<Call> = ids
+                .chunks(self.page_size())
+                .enumerate()
+                .map(|(i, ids)| self.get_call(json!(ids), REPLY_PROPERTIES, &i.to_string()))
+                .collect();
+            for calls in calls.chunks(self.client.limits().max_calls_in_request) {
+                for answer in self.call(calls)? {
+                    answer["list"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .for_each(&mut each);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every message matching any of these filters, several filters to a request.
+    fn read_matching(&mut self, filters: &[Value], mut each: impl FnMut(&Value)) -> Result<()> {
+        let size = self.page_size();
+        let pairs = (self.client.limits().max_calls_in_request / 2).max(1);
+        for some in filters.chunks(pairs) {
+            let mut calls = Vec::new();
+            for (i, filter) in some.iter().enumerate() {
+                let query = format!("q{i}");
+                calls.push(self.query_call(filter, 0, size, false, &query));
+                let back = json!({"resultOf": query, "name": "Email/query", "path": "/ids"});
+                calls.push(self.get_call(back, REPLY_PROPERTIES, &format!("g{i}")));
+            }
+            for (filter, pair) in some.iter().zip(self.call(&calls)?.chunks(2)) {
+                let got = pair[1]["list"].as_array().map_or(0, Vec::len);
+                if (pair[0]["total"].as_u64().unwrap_or(0) as usize) > got {
+                    self.scan(filter, REPLY_PROPERTIES, &mut each)?;
+                    continue;
+                }
+                pair[1]["list"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .for_each(&mut each);
+            }
+        }
+        Ok(())
+    }
+
     /// The text bodies of these messages, each part cut after `max` bytes if given.
     fn bodies(&self, handles: &[String], max: Option<usize>) -> Result<HashMap<String, Text>> {
         let mut args = self.args(
@@ -854,24 +1000,27 @@ impl Jmap {
             .collect())
     }
 
-    /// Stalwart matches no `header` condition, so list mail is left out here: the ids of all matches are
+    /// Stalwart matches no `header` condition, so list mail is told apart here: the ids of all matches are
     /// read with their `List-Id`, then the page is fetched.
-    fn search_without_lists(
+    fn search_by_reading(
         &mut self,
         filter: &Value,
+        only_lists: bool,
         offset: usize,
         limit: usize,
     ) -> Result<Found> {
-        let ((mut ids, state), changed) = steady(|| {
+        let ((mut ids, state, looked_at), changed) = steady(|| {
             let mut ids = Vec::new();
+            let mut looked_at = 0;
             let states = self.scan(filter, &["id", "receivedAt", LIST_ID], |v| {
-                if !v[LIST_ID].is_string() {
+                looked_at += 1;
+                if v[LIST_ID].is_string() == only_lists {
                     let at = v["receivedAt"].as_str().unwrap_or_default().to_owned();
                     ids.push((at, v["id"].as_str().unwrap_or_default().to_owned()));
                 }
             })?;
             let state = states.last().cloned().unwrap_or_default();
-            Ok(((ids, state), states))
+            Ok(((ids, state, looked_at), states))
         })?;
         ids.sort_by(|a, b| b.cmp(a));
         let total = ids.len();
@@ -890,6 +1039,7 @@ impl Jmap {
             state,
             changed,
             undated: 0,
+            looked_at,
         })
     }
 
@@ -900,49 +1050,58 @@ impl Jmap {
         by: Group,
     ) -> Result<(Counted, BTreeSet<String>)> {
         let folders = self.counted_folders(query)?;
-        let mut properties = vec![match by {
-            Group::Sender | Group::Domain => "from",
-            Group::Folder => "mailboxIds",
-            Group::Month => "receivedAt",
-        }];
-        if query.no_lists {
-            properties.push(LIST_ID);
-        }
-        let mut groups = BTreeMap::new();
-        let mut total = 0;
+        let mut properties = vec!["keywords", "receivedAt", LIST_ID];
+        properties.extend_from_slice(match by {
+            Group::Sender | Group::Domain => &["from"],
+            Group::Recipient => &["to", "cc", "bcc"],
+            Group::Folder => &["mailboxIds"],
+            Group::Month | Group::Year => &[],
+        });
+        let mut groups = Tally::default();
+        let (mut total, mut looked_at) = (0, 0);
         let states = self.scan(filter, &properties, |v| {
-            if query.no_lists && v[LIST_ID].is_string() {
+            looked_at += 1;
+            let list = v[LIST_ID].is_string();
+            if query.lists.is_some_and(|only| only != list) {
                 return;
             }
             total += 1;
-            let mut add = |key: String| *groups.entry(key).or_insert(0) += 1;
+            let who = |key: &str| -> Vec<Correspondent> {
+                v[key]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|a| {
+                        correspondent(a["name"].as_str(), a["email"].as_str().unwrap_or_default())
+                    })
+                    .collect()
+            };
+            let marks = Marks {
+                unread: v["keywords"]["$seen"] != true,
+                answered: v["keywords"]["$answered"] == true,
+                list,
+                at: Instant::parse(v["receivedAt"].as_str().unwrap_or_default()).ok(),
+            };
+            let month = marks.at.map(|at| month_number(at, query.zone.as_ref()));
             match by {
-                Group::Sender | Group::Domain => {
-                    let from: Vec<Correspondent> = v["from"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|a| {
-                            correspondent(
-                                a["name"].as_str(),
-                                a["email"].as_str().unwrap_or_default(),
-                            )
-                        })
-                        .collect();
-                    sender_groups(&from, by == Group::Domain)
-                        .into_iter()
-                        .for_each(add);
-                }
-                Group::Month => add(
-                    match Instant::parse(v["receivedAt"].as_str().unwrap_or_default()) {
-                        Ok(at) => month_name(month_number(at, query.zone.as_ref())),
-                        Err(_) => "unknown".into(),
-                    },
-                ),
+                Group::Sender | Group::Domain => sender_groups(&who("from"), by == Group::Domain)
+                    .into_iter()
+                    .for_each(|key| groups.add(key, &marks)),
+                Group::Recipient => recipient_groups(
+                    ["to", "cc", "bcc"]
+                        .iter()
+                        .flat_map(|k| who(k))
+                        .collect::<Vec<_>>()
+                        .iter(),
+                )
+                .into_iter()
+                .for_each(|key| groups.add(key, &marks)),
+                Group::Month => groups.add(month.map_or("unknown".into(), month_name), &marks),
+                Group::Year => groups.add(month.map_or("unknown".into(), year_name), &marks),
                 Group::Folder => {
                     for (id, path) in &folders {
                         if v["mailboxIds"][id] == true {
-                            add(path.clone());
+                            groups.add(path.clone(), &marks);
                         }
                     }
                 }
@@ -951,118 +1110,13 @@ impl Jmap {
         let state = states.last().cloned().unwrap_or_default();
         let counted = Counted {
             total,
-            groups: ordered(groups, by),
+            groups: groups.ordered(by),
             state,
             changed: false,
             undated: 0,
+            looked_at,
         };
         Ok((counted, states))
-    }
-
-    /// By folder or month: one query for each.
-    fn count_by_asking(
-        &mut self,
-        query: &Query,
-        filter: &Value,
-        by: Group,
-    ) -> Result<(Counted, BTreeSet<String>)> {
-        let mut groups = BTreeMap::new();
-        let mut states = BTreeSet::new();
-        let total = match by {
-            Group::Sender | Group::Domain => return self.count_by_reading(query, filter, by),
-            Group::Folder => {
-                let folders = self.counted_folders(query)?;
-                let mut filters: Vec<Value> = folders
-                    .iter()
-                    .map(|(i, _)| match filter.is_null() {
-                        true => json!({"inMailbox": i}),
-                        false => {
-                            json!({"operator": "AND", "conditions": [filter, {"inMailbox": i}]})
-                        }
-                    })
-                    .collect();
-                filters.push(filter.clone());
-                let mut totals = self.totals(&filters, &mut states)?;
-                let total = totals.pop().unwrap_or(0);
-                for ((_, path), n) in folders.iter().zip(totals) {
-                    *groups.entry(path.clone()).or_insert(0) += n;
-                }
-                total
-            }
-            Group::Month => {
-                let ends = self.call(&[
-                    self.query_call(filter, 0, 1, true, "a"),
-                    self.query_call(filter, 0, 1, false, "z"),
-                    self.get_call(
-                        json!({"resultOf": "a", "name": "Email/query", "path": "/ids"}),
-                        &["receivedAt"],
-                        "ga",
-                    ),
-                    self.get_call(
-                        json!({"resultOf": "z", "name": "Email/query", "path": "/ids"}),
-                        &["receivedAt"],
-                        "gz",
-                    ),
-                ])?;
-                states.extend([state_of(&ends[0]), state_of(&ends[1])]);
-                let zone = query.zone.as_ref();
-                let month = |a: &Value| -> Option<i32> {
-                    let at = Instant::parse(a["list"][0]["receivedAt"].as_str()?).ok()?;
-                    Some(month_number(at, zone))
-                };
-                if let (Some(first), Some(last)) = (month(&ends[2]), month(&ends[3])) {
-                    // a single absurd date must not make thousands of queries
-                    if last - first > 1200 {
-                        return Err(Error::from(
-                            "the mail spans more than a century: give `after`",
-                        ));
-                    }
-                    let mut filters = Vec::new();
-                    for m in first..=last {
-                        let span = json!({"after": utc(month_start(m, zone)?),
-                            "before": utc(month_start(m + 1, zone)?)});
-                        filters.push(match filter.is_null() {
-                            true => span,
-                            false => json!({"operator": "AND", "conditions": [filter, span]}),
-                        });
-                    }
-                    for (m, n) in (first..=last).zip(self.totals(&filters, &mut states)?) {
-                        groups.insert(month_name(m), n);
-                    }
-                }
-                ends[0]["total"].as_u64().unwrap_or(0) as usize
-            }
-        };
-        let counted = Counted {
-            total,
-            groups: ordered(groups, by),
-            state: states.last().cloned().unwrap_or_default(),
-            changed: false,
-            undated: 0,
-        };
-        Ok((counted, states))
-    }
-
-    /// How many match each filter; as many filters in a request as the server takes.
-    fn totals(&self, filters: &[Value], states: &mut BTreeSet<String>) -> Result<Vec<usize>> {
-        let mut out = Vec::with_capacity(filters.len());
-        for some in filters.chunks(self.client.limits().max_calls_in_request) {
-            let calls: Vec<Call> = some
-                .iter()
-                .enumerate()
-                .map(|(i, f)| self.query_call(f, 0, 1, false, &i.to_string()))
-                .collect();
-            for a in self.call(&calls)? {
-                states.insert(state_of(&a));
-                out.push(
-                    a["total"]
-                        .as_u64()
-                        .ok_or_else(|| Error::from("the server gave no total"))?
-                        as usize,
-                );
-            }
-        }
-        Ok(out)
     }
 }
 

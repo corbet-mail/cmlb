@@ -25,7 +25,7 @@ pub use text::html_to_text;
 
 use cml::convention::id::AnyId;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A sentence to show, and whether it says that the server refused the sign-in.
 #[derive(Debug)]
@@ -66,10 +66,12 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Query {
     /// Whole words in subject, addresses or body; a server may also match their other forms.
     pub text: Option<String>,
-    /// Whole words of the sender's address or name, or a whole domain (see [`words`]).
-    pub from: Option<String>,
+    /// Whole words of the sender's address or name, or a whole domain (see [`words`]); any of these.
+    pub from: Vec<String>,
     /// The same for To, Cc and Bcc.
-    pub to: Option<String>,
+    pub to: Vec<String>,
+    /// The same in any of From, To, Cc and Bcc: mail with that person, both ways.
+    pub with: Vec<String>,
     /// A role (`inbox`, `sent`, ...) or a path such as `Inbox/Work`; letter case is ignored.
     pub folder: Option<String>,
     /// Received at or after.
@@ -80,8 +82,8 @@ pub struct Query {
     /// Not marked answered.
     pub unanswered: bool,
     pub attachment: bool,
-    /// Leaves out mail with a `List-Id`.
-    pub no_lists: bool,
+    /// `Some(true)`: only mail with a `List-Id`; `Some(false)`: only mail without.
+    pub lists: Option<bool>,
     /// Also junk and trash with their subfolders, which are left out unless `folder` names one of them.
     pub everywhere: bool,
     /// The zone months are counted in; UTC if none.
@@ -95,6 +97,10 @@ pub enum Group {
     Folder,
     /// The month of receipt in [`Query::zone`], `YYYY-MM`; `unknown` without a date.
     Month,
+    /// To, Cc and Bcc: each address once per message.
+    Recipient,
+    /// `YYYY`, as [`Group::Month`].
+    Year,
 }
 
 /// A message and how this store finds it again.
@@ -146,18 +152,72 @@ pub struct Found {
     pub changed: bool,
     /// Left out because a span of time was asked for and their date is unknown.
     pub undated: usize,
+    /// How many messages had to be read one by one because the server cannot filter this; 0 if none.
+    pub looked_at: usize,
+}
+
+/// One group of a count.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupCount {
+    pub key: String,
+    pub total: usize,
+    pub unread: usize,
+    /// Marked answered.
+    pub answered: usize,
+    /// With a `List-Id`.
+    pub list: usize,
+    /// The earliest and latest time of receipt known.
+    pub first: Option<Instant>,
+    pub last: Option<Instant>,
+}
+
+/// What a count takes from one message.
+pub(crate) struct Marks {
+    pub unread: bool,
+    pub answered: bool,
+    pub list: bool,
+    pub at: Option<Instant>,
+}
+
+#[derive(Default)]
+pub(crate) struct Tally(BTreeMap<String, GroupCount>);
+
+impl Tally {
+    pub fn add(&mut self, key: String, m: &Marks) {
+        let g = self.0.entry(key.clone()).or_insert_with(|| GroupCount {
+            key,
+            ..GroupCount::default()
+        });
+        g.total += 1;
+        g.unread += usize::from(m.unread);
+        g.answered += usize::from(m.answered);
+        g.list += usize::from(m.list);
+        g.first = g.first.into_iter().chain(m.at).min();
+        g.last = g.last.into_iter().chain(m.at).max();
+    }
+
+    /// Largest first, then by name; months and years in time order.
+    pub fn ordered(self, by: Group) -> Vec<GroupCount> {
+        let mut all: Vec<GroupCount> = self.0.into_values().collect();
+        if !matches!(by, Group::Month | Group::Year) {
+            all.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.key.cmp(&b.key)));
+        }
+        all
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Counted {
     /// Messages that match.
     pub total: usize,
-    /// Largest first, months in time order. A message in two folders counts in both.
-    pub groups: Vec<(String, usize)>,
+    /// Largest first, months and years in time order. A message in two folders counts in both.
+    pub groups: Vec<GroupCount>,
     /// As in [`Found`].
     pub state: String,
     pub changed: bool,
     pub undated: usize,
+    /// How many messages were read one by one for this.
+    pub looked_at: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -181,6 +241,9 @@ pub trait MailStore {
     /// The thread the message is in, oldest first.
     fn thread(&mut self, key: &str) -> Result<Vec<Hit>>;
 
+    /// The same by [`Hit::thread`].
+    fn thread_by_id(&mut self, thread: &str) -> Result<Vec<Hit>>;
+
     /// The readable text of each message, in the order asked; `None` where the store has none.
     /// A very long text may be `cut`.
     fn texts(&mut self, handles: &[String]) -> Result<Vec<Option<Text>>>;
@@ -191,6 +254,10 @@ pub trait MailStore {
     /// A reply is a message of the owner, not a forward and not an automatic answer, that names the message in `In-Reply-To` or
     /// `References`, or comes later in its thread and goes to its sender; or the mark "answered".
     fn replied(&mut self, hits: &[Hit]) -> Result<Replies>;
+
+    /// The mirror of [`MailStore::replied`], for the owner's own messages: whether somebody else has named one in
+    /// `In-Reply-To` or `References`, or a recipient has written later in its thread. Automatic replies are none.
+    fn answered_by_others(&mut self, hits: &[Hit]) -> Result<Vec<bool>>;
 }
 
 /// A UUID version 8 from SHA-256 over family, kind, account and the standard's own id: the same after a
@@ -237,6 +304,24 @@ pub fn message_id(
     }
 }
 
+/// What to say when a key or thread leads nowhere.
+pub(crate) const NO_MESSAGE: &str = "there is no such message; `id` takes the `id` of a row from `search` of the same `source`, or a `stable_id` from `show`";
+pub(crate) const NO_THREAD: &str = "there is no such thread; `thread` takes the `thread` of a row from `search` of the same `source`";
+
+/// Names the folders there are: the caller can then pick one.
+pub(crate) fn no_folder<'a>(folders: impl Iterator<Item = &'a Folder>) -> Error {
+    const NAMED: usize = 30;
+    let all: Vec<String> = folders.map(|f| path_text(&f.path)).collect();
+    let more = match all.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        n => format!(" and {n} more (see `folders`)"),
+    };
+    let named = all[..all.len().min(NAMED)].join(", ");
+    Error::from(format!(
+        "there is no such folder; `folder` takes a role (inbox, sent) or one of these paths: {named}{more}"
+    ))
+}
+
 /// The address of a correspondent in lower case, or the text as written.
 pub fn address_of(who: &Correspondent) -> String {
     match who {
@@ -280,6 +365,20 @@ pub fn sender_groups(from: &[Correspondent], by_domain: bool) -> BTreeSet<String
         .collect()
 }
 
+/// The groups a message counts in by its recipients, as [`sender_groups`].
+pub fn recipient_groups<'a>(to: impl Iterator<Item = &'a Correspondent>) -> BTreeSet<String> {
+    let all: BTreeSet<String> = to
+        .map(|who| match who {
+            Correspondent::Party(_) => address_of(who),
+            Correspondent::Written { .. } => "(unreadable address)".to_owned(),
+        })
+        .collect();
+    if all.is_empty() {
+        return BTreeSet::from(["(no recipient)".to_owned()]);
+    }
+    all
+}
+
 pub(crate) fn is_forward(subject: &str) -> bool {
     let s = subject.trim_start().trim_start_matches('[').to_lowercase();
     ["fwd:", "fw:", "wg:", "tr:"]
@@ -296,24 +395,12 @@ pub(crate) fn month_number(t: Instant, zone: Option<&TimeZone>) -> i32 {
     i32::from(day.year()) * 12 + i32::from(day.month()) - 1
 }
 
-pub(crate) fn month_name(m: i32) -> String {
-    format!("{:04}-{:02}", m.div_euclid(12), m.rem_euclid(12) + 1)
+pub(crate) fn year_name(m: i32) -> String {
+    format!("{:04}", m.div_euclid(12))
 }
 
-/// The first instant of a month in a zone.
-pub(crate) fn month_start(m: i32, zone: Option<&TimeZone>) -> Result<Instant> {
-    let bad = || Error::from("a month outside the calendar");
-    let day = jiff::civil::Date::new(
-        i16::try_from(m.div_euclid(12)).map_err(|_| bad())?,
-        i8::try_from(m.rem_euclid(12) + 1).map_err(|_| bad())?,
-        1,
-    )
-    .map_err(|_| bad())?;
-    let start = day
-        .to_datetime(jiff::civil::Time::midnight())
-        .to_zoned_datetime(zone.cloned().unwrap_or(TimeZone::UTC))
-        .map_err(|_| bad())?;
-    Instant::from_unix_ms(start.timestamp().as_millisecond()).map_err(|_| bad())
+pub(crate) fn month_name(m: i32) -> String {
+    format!("{:04}-{:02}", m.div_euclid(12), m.rem_euclid(12) + 1)
 }
 
 pub fn domain_of(address: &str) -> &str {

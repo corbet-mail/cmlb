@@ -125,7 +125,13 @@ fn jmap_says_what_it_does_not_cover() {
     assert_eq!(store.folders().unwrap().len(), listed + 4);
     let counted = store.count(&q(), Group::Folder).unwrap();
     assert_eq!(counted.total, 4, "without what lies below the trash");
-    let of = |name: &str| counted.groups.iter().find(|g| g.0 == name).map(|g| g.1);
+    let of = |name: &str| {
+        counted
+            .groups
+            .iter()
+            .find(|g| g.key == name)
+            .map(|g| g.total)
+    };
     assert_eq!(
         (of("A/B"), of("A\\/B")),
         (Some(1), Some(1)),
@@ -151,7 +157,7 @@ fn jmap_says_what_it_does_not_cover() {
     assert_eq!(store.search(&everywhere, 0, 9).unwrap().total, 5);
 
     let senders = store.count(&q(), Group::Sender).unwrap();
-    let keys: Vec<&str> = senders.groups.iter().map(|g| g.0.as_str()).collect();
+    let keys: Vec<&str> = senders.groups.iter().map(|g| g.key.as_str()).collect();
     assert_eq!(senders.total, 4);
     assert_eq!(
         keys,
@@ -169,7 +175,11 @@ fn jmap_says_what_it_does_not_cover() {
         ..q()
     };
     let months = store.count(&zoned, Group::Month).unwrap();
-    assert_eq!(months.groups, [("2026-05".to_owned(), 4)]);
+    assert_eq!(months.groups.len(), 1);
+    assert_eq!(
+        (months.groups[0].key.as_str(), months.groups[0].total),
+        ("2026-05", 4)
+    );
     assert_eq!(store.count(&q(), Group::Month).unwrap().groups.len(), 2);
 
     // a second page after the mail changed has another state
@@ -261,7 +271,7 @@ fn jmap_says_what_it_does_not_cover() {
         .iter()
         .map(|who| {
             let query = Query {
-                from: Some(format!("{who}@z.test")),
+                from: vec![format!("{who}@z.test")],
                 ..q()
             };
             store.search(&query, 0, 1).unwrap().items.remove(0)
@@ -359,7 +369,11 @@ fn mail_that_arrives_while_count_reads_is_said() {
         until("a count says that mail arrived", || {
             last = store.count(&Query::default(), Group::Sender).unwrap();
             assert!(last.total >= 300, "{last:?}");
-            assert_eq!(last.groups, [("a@x.test".to_owned(), last.total)]);
+            assert_eq!(last.groups.len(), 1);
+            assert_eq!(
+                (last.groups[0].key.as_str(), last.groups[0].total),
+                ("a@x.test", last.total)
+            );
             last.changed
         });
         stop.store(true, Ordering::SeqCst);

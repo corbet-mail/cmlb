@@ -145,7 +145,7 @@ pub fn check(store: &mut dyn MailStore, bodies: bool) {
         subjects(
             store,
             &Query {
-                from: Some("ada@supplier.test".into()),
+                from: vec!["ada@supplier.test".into()],
                 ..q()
             }
         ),
@@ -155,7 +155,7 @@ pub fn check(store: &mut dyn MailStore, bodies: bool) {
         subjects(
             store,
             &Query {
-                from: Some("supplier.test".into()),
+                from: vec!["supplier.test".into()],
                 ..q()
             }
         )
@@ -167,7 +167,7 @@ pub fn check(store: &mut dyn MailStore, bodies: bool) {
         subjects(
             store,
             &Query {
-                to: Some("ada@supplier.test".into()),
+                to: vec!["ada@supplier.test".into()],
                 ..q()
             }
         ),
@@ -178,7 +178,7 @@ pub fn check(store: &mut dyn MailStore, bodies: bool) {
         subjects(
             store,
             &Query {
-                from: Some(f.into()),
+                from: vec![f.into()],
                 ..q()
             },
         )
@@ -232,7 +232,7 @@ pub fn check(store: &mut dyn MailStore, bodies: bool) {
         subjects(
             store,
             &Query {
-                no_lists: true,
+                lists: Some(false),
                 ..q()
             }
         )
@@ -259,7 +259,7 @@ pub fn check(store: &mut dyn MailStore, bodies: bool) {
     let pairs = |c: &Counted| {
         c.groups
             .iter()
-            .map(|(k, n)| format!("{k}={n}"))
+            .map(|g| format!("{}={}", g.key, g.total))
             .collect::<Vec<_>>()
             .join(" ")
     };
@@ -280,7 +280,7 @@ pub fn check(store: &mut dyn MailStore, bodies: bool) {
     let folders = count(store, &q(), Group::Folder);
     assert_eq!(folders.total, 5);
     assert_eq!(
-        folders.groups.iter().map(|g| g.1).collect::<Vec<_>>(),
+        folders.groups.iter().map(|g| g.total).collect::<Vec<_>>(),
         [4, 1]
     );
     let listed = store.folders().expect("folders");

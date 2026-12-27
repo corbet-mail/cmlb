@@ -6,7 +6,7 @@
 
 use crate::*;
 use cml::convention::id::Id;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 /// One message and what a [`Message`] does not carry.
 #[derive(Clone, Debug)]
@@ -53,6 +53,10 @@ fn words_of(who: &[Correspondent]) -> HashSet<String> {
 
 fn flag(m: &Message, f: Flag) -> bool {
     m.flags.iter().any(|x| x.known() == Some(&f))
+}
+
+fn listed(m: &Message) -> bool {
+    m.list.as_ref().is_some_and(|l| l.list_id.is_some())
 }
 
 fn role(f: &Folder) -> Option<FolderRole> {
@@ -133,7 +137,7 @@ impl Memory {
                     .map(|f| f.id)
                     .collect();
                 if found.is_empty() {
-                    return Err(Error::from("there is no such folder"));
+                    return Err(no_folder(self.folders.iter()));
                 }
                 Some(found)
             }
@@ -145,7 +149,17 @@ impl Memory {
             discarded(self.folders.iter())
         };
         let wanted = |s: &Option<String>| s.as_deref().map(words);
-        let (text, from, to) = (wanted(&q.text), wanted(&q.from), wanted(&q.to));
+        let text = wanted(&q.text);
+        let people = |all: &[String]| all.iter().map(|p| words(p)).collect::<Vec<_>>();
+        let (from, to, with) = (people(&q.from), people(&q.to), people(&q.with));
+        // whether any of the people asked for is in any of these headers; nobody asked for is no filter
+        let among = |people: &[Vec<String>], headers: &[&[Correspondent]]| {
+            people.is_empty()
+                || headers.iter().any(|h| {
+                    let words = words_of(h);
+                    people.iter().any(|p| all_in(p, &words))
+                })
+        };
         let others = |s: &Stored| {
             let m = &s.message;
             only.as_ref()
@@ -154,15 +168,10 @@ impl Memory {
                 && !(q.unread && flag(m, Flag::Seen))
                 && !(q.unanswered && flag(m, Flag::Answered))
                 && !(q.attachment && m.attachments.is_empty())
-                && !(q.no_lists && m.list.as_ref().is_some_and(|l| l.list_id.is_some()))
-                && from
-                    .as_deref()
-                    .is_none_or(|n| all_in(n, &words_of(&m.from)))
-                && to.as_deref().is_none_or(|n| {
-                    [&m.to, &m.cc, &m.bcc]
-                        .iter()
-                        .any(|h| all_in(n, &words_of(h)))
-                })
+                && q.lists.is_none_or(|only| only == listed(m))
+                && among(&from, &[&m.from])
+                && among(&to, &[&m.to, &m.cc, &m.bcc])
+                && among(&with, &[&m.from, &m.to, &m.cc, &m.bcc])
                 && text.as_deref().is_none_or(|n| {
                     let mut all: HashSet<String> = words(&m.subject).into_iter().collect();
                     for header in [&m.from, &m.to, &m.cc, &m.bcc] {
@@ -188,18 +197,9 @@ impl Memory {
     fn find(&self, key: &str) -> Result<&Stored> {
         match self.by_key.get(key) {
             Some(&i) => Ok(&self.mail[i]),
-            None => Err(Error::from("there is no such message")),
+            None => Err(Error::from(NO_MESSAGE)),
         }
     }
-}
-
-/// Largest first, then by name; months in time order.
-pub(crate) fn ordered(groups: BTreeMap<String, usize>, by: Group) -> Vec<(String, usize)> {
-    let mut all: Vec<(String, usize)> = groups.into_iter().filter(|(_, n)| *n > 0).collect();
-    if by != Group::Month {
-        all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    }
-    all
 }
 
 impl MailStore for Memory {
@@ -235,21 +235,28 @@ impl MailStore for Memory {
             state: self.mail.len().to_string(),
             changed: false,
             undated,
+            looked_at: 0,
         })
     }
 
     fn count(&mut self, query: &Query, by: Group) -> Result<Counted> {
         let (all, undated) = self.matching(query)?;
         let left_out = discarded(self.folders.iter());
-        let mut groups = BTreeMap::new();
+        let mut groups = Tally::default();
         let total = all.len();
         for s in all {
             let m = &s.message;
             let keys: Vec<String> = match by {
                 Group::Sender => sender_groups(&m.from, false).into_iter().collect(),
                 Group::Domain => sender_groups(&m.from, true).into_iter().collect(),
-                Group::Month if s.undated => vec!["unknown".into()],
+                Group::Month | Group::Year if s.undated => vec!["unknown".into()],
                 Group::Month => vec![month_name(month_number(m.received_at, query.zone.as_ref()))],
+                Group::Year => {
+                    vec![year_name(month_number(m.received_at, query.zone.as_ref()))]
+                }
+                Group::Recipient => recipient_groups(m.to.iter().chain(&m.cc).chain(&m.bcc))
+                    .into_iter()
+                    .collect(),
                 Group::Folder => self
                     .folders
                     .iter()
@@ -261,16 +268,23 @@ impl MailStore for Memory {
                     .map(|f| path_text(&f.path))
                     .collect(),
             };
+            let marks = Marks {
+                unread: !flag(m, Flag::Seen),
+                answered: flag(m, Flag::Answered),
+                list: listed(m),
+                at: (!s.undated).then_some(m.received_at),
+            };
             for key in keys {
-                *groups.entry(key).or_insert(0) += 1;
+                groups.add(key, &marks);
             }
         }
         Ok(Counted {
             total,
-            groups: ordered(groups, by),
+            groups: groups.ordered(by),
             state: self.mail.len().to_string(),
             changed: false,
             undated,
+            looked_at: 0,
         })
     }
 
@@ -289,6 +303,60 @@ impl MailStore for Memory {
             .rev()
             .filter(|s| s.thread == one.thread)
             .map(|s| self.hit(s))
+            .collect())
+    }
+
+    fn thread_by_id(&mut self, thread: &str) -> Result<Vec<Hit>> {
+        let all: Vec<Hit> = self
+            .mail
+            .iter()
+            .rev()
+            .filter(|s| !thread.is_empty() && s.thread == thread)
+            .map(|s| self.hit(s))
+            .collect();
+        if all.is_empty() {
+            return Err(Error::from(NO_THREAD));
+        }
+        Ok(all)
+    }
+
+    fn answered_by_others(&mut self, hits: &[Hit]) -> Result<Vec<bool>> {
+        let sent: Vec<_> = self
+            .folders
+            .iter()
+            .filter(|f| matches!(role(f), Some(FolderRole::Sent | FolderRole::Drafts)))
+            .map(|f| f.id)
+            .collect();
+        Ok(hits
+            .iter()
+            .map(|h| {
+                let m = &h.message;
+                let id = m.message_id.as_ref();
+                let mine: Vec<String> = m.from.iter().map(address_of).collect();
+                let asked: Vec<String> =
+                    m.to.iter()
+                        .chain(&m.cc)
+                        .chain(&m.bcc)
+                        .map(address_of)
+                        .collect();
+                self.mail.iter().any(|s| {
+                    let r = &s.message;
+                    if r.folders.iter().any(|f| sent.contains(f))
+                        || r.from.iter().any(|c| mine.contains(&address_of(c)))
+                        || r.automatic.as_ref().and_then(|a| a.known()) == Some(&Automatic::Replied)
+                    {
+                        return false;
+                    }
+                    id.is_some_and(|id| {
+                        r.in_reply_to.as_ref() == Some(id) || s.references.contains(id)
+                    }) || (!h.thread.is_empty()
+                        && s.thread == h.thread
+                        && !h.undated
+                        && !s.undated
+                        && r.received_at > m.received_at
+                        && r.from.iter().any(|c| asked.contains(&address_of(c))))
+                })
+            })
             .collect())
     }
 

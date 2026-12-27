@@ -16,7 +16,10 @@ let page = store.search(&unread, 0, 20)?;          // newest first, with the tot
 let per_sender = store.count(&unread, Group::Sender)?;
 let thread = store.thread(&page.items[0].handle)?;
 let replies = store.replied(&page.items)?;         // which of them the owner has replied to
+let answers = store.answered_by_others(&mine)?;    // the other way: which of the owner's mails got an answer
 ```
+
+`Query` takes several people in `from`, `to` and `with` (any role); a count also groups by recipient and year, and each group says how many are unread, answered and of lists, and its first and last time.
 
 A reply is a message of the owner, not a forward, a draft or an automatic answer, that names the message in `In-Reply-To` or `References`, or comes later in its thread and goes to its sender. The mark "answered" counts too.
 
@@ -39,8 +42,8 @@ A mail is marked as read in part (`partly`) when a script, style or title is nev
 
 ## Limits of the JMAP adapter
 
-- Tried with Stalwart 1.2.4. It matches no `header` filter: mail of lists is left out while reading, and a reply in another thread (a changed subject) is looked for in the owner's mail to the sender since the message came. A reply that changed the subject and went only to somebody else is not found.
-- JMAP has no grouping: counting by sender or domain reads the `From` of every match.
+- Tried with Stalwart 1.2.4. It matches no `header` filter: mail of lists is told apart while reading, and a reply in another thread (a changed subject) is looked for in the owner's mail to the sender since the message came. A reply that changed the subject and went only to somebody else is not found.
+- JMAP has no grouping: a count reads a few properties of every match; a count and the filter on list mail say how many messages they read (`looked_at`).
 - Finding a message by its stable id the first time reads the `Message-ID` of every message.
 - The server's text index follows a write a little later: very new mail may be missing from a search by words or addresses.
 

@@ -147,5 +147,8 @@ fn the_stand_in_matches_words_and_keeps_unknown_dates_apart() {
     let found = count(&mut store, &since);
     assert_eq!((found.total, found.undated), (1, 1));
     let months = store.count(&Query::default(), Group::Month).unwrap();
-    assert_eq!(months.groups[1], ("unknown".to_owned(), 1));
+    assert_eq!(
+        (months.groups[1].key.as_str(), months.groups[1].total),
+        ("unknown", 1)
+    );
 }
