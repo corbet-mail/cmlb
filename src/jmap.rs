@@ -48,13 +48,8 @@ const PROPERTIES: &[&str] = &[
 ];
 
 fn failed(e: cmll::Error) -> Error {
-    Error(e.to_string())
-}
-
-/// Whether the server refused the sign-in itself (401), so that a caller with a token can renew it.
-/// Compared by the sentence, which is all that [`Error`] keeps of the client's error.
-pub fn refused(e: &Error) -> bool {
-    e.0 == cmll::Error::Unauthorized { status: 401 }.to_string()
+    let refused = matches!(e, cmll::Error::Unauthorized { status: 401 });
+    Error(e.to_string(), refused)
 }
 
 pub struct Jmap {
@@ -155,7 +150,7 @@ impl Jmap {
                 .map(|(i, _)| i)
                 .collect();
             match ids.as_slice() {
-                [] => return Err(Error("there is no such folder".into())),
+                [] => return Err(Error::from("there is no such folder")),
                 [one] => all.push(json!({"inMailbox": one})),
                 many => all.push(json!({"operator": "OR",
                     "conditions": many.iter().map(|i| json!({"inMailbox": i})).collect::<Vec<_>>()})),
@@ -275,7 +270,7 @@ impl Jmap {
                 .collect()
         };
         let received = Instant::parse(text("receivedAt"))
-            .map_err(|_| Error("the server gave a message without a time of receipt".into()))?;
+            .map_err(|_| Error::from("the server gave a message without a time of receipt"))?;
         let header = v["messageId"][0].as_str();
         let size = v["size"].as_u64().unwrap_or(0);
         let subject = text("subject").to_owned();
@@ -400,7 +395,7 @@ impl Jmap {
                 }
             },
         )?;
-        let found = found.ok_or_else(|| Error("there is no such message".into()))?;
+        let found = found.ok_or_else(|| Error::from("there is no such message"))?;
         self.known.insert(key.to_owned(), found.clone());
         Ok(found)
     }
@@ -511,7 +506,7 @@ impl MailStore for Jmap {
         ])?;
         let total = answers[0]["total"]
             .as_u64()
-            .ok_or_else(|| Error("the server gave no total".into()))?;
+            .ok_or_else(|| Error::from("the server gave no total"))?;
         let mut items = self.hits(&answers[1]["list"])?;
         // the get need not keep the query's order
         let order: Vec<&str> = answers[0]["ids"]
@@ -550,7 +545,7 @@ impl MailStore for Jmap {
         let answers = self.call(&[self.get_call(json!([handle]), PROPERTIES, "g")])?;
         self.hits(&answers[0]["list"])?
             .pop()
-            .ok_or_else(|| Error("there is no such message".into()))
+            .ok_or_else(|| Error::from("there is no such message"))
     }
 
     fn thread(&mut self, key: &str) -> Result<Vec<Hit>> {
@@ -570,7 +565,7 @@ impl MailStore for Jmap {
         ])?;
         let mut all = self.hits(&answers[2]["list"])?;
         if all.is_empty() {
-            return Err(Error("there is no such message".into()));
+            return Err(Error::from("there is no such message"));
         }
         all.sort_by(|a, b| {
             (a.message.received_at, &a.handle).cmp(&(b.message.received_at, &b.handle))
@@ -594,7 +589,7 @@ impl MailStore for Jmap {
                     .get(h)
                     .cloned()
                     .map(Some)
-                    .ok_or_else(|| Error("there is no such message".into()))
+                    .ok_or_else(|| Error::from("there is no such message"))
             })
             .collect()
     }
@@ -609,7 +604,7 @@ impl MailStore for Jmap {
         found
             .remove(&handle)
             .map(Some)
-            .ok_or_else(|| Error("there is no such message".into()))
+            .ok_or_else(|| Error::from("there is no such message"))
     }
 
     fn replied(&mut self, hits: &[Hit]) -> Result<Replies> {
@@ -1016,8 +1011,8 @@ impl Jmap {
                 if let (Some(first), Some(last)) = (month(&ends[2]), month(&ends[3])) {
                     // a single absurd date must not make thousands of queries
                     if last - first > 1200 {
-                        return Err(Error(
-                            "the mail spans more than a century: give `after`".into(),
+                        return Err(Error::from(
+                            "the mail spans more than a century: give `after`",
                         ));
                     }
                     let mut filters = Vec::new();
@@ -1060,7 +1055,7 @@ impl Jmap {
                 out.push(
                     a["total"]
                         .as_u64()
-                        .ok_or_else(|| Error("the server gave no total".into()))?
+                        .ok_or_else(|| Error::from("the server gave no total"))?
                         as usize,
                 );
             }
@@ -1088,5 +1083,18 @@ mod tests {
         assert_eq!(run([1, 1]), ((1, false), 1));
         assert_eq!(run([2, 1]), ((2, false), 2));
         assert_eq!(run([2, 2]), ((2, true), 2));
+    }
+}
+
+#[cfg(test)]
+mod refusal {
+    use super::*;
+
+    #[test]
+    fn a_refusal_is_a_kind_and_not_a_sentence() {
+        let refused = failed(cmll::Error::Unauthorized { status: 401 });
+        assert!(refused.is_refused());
+        assert!(!Error::from(refused.0).is_refused());
+        assert!(!failed(cmll::Error::Unauthorized { status: 403 }).is_refused());
     }
 }

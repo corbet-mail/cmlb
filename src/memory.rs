@@ -133,7 +133,7 @@ impl Memory {
                     .map(|f| f.id)
                     .collect();
                 if found.is_empty() {
-                    return Err(Error("there is no such folder".into()));
+                    return Err(Error::from("there is no such folder"));
                 }
                 Some(found)
             }
@@ -188,7 +188,7 @@ impl Memory {
     fn find(&self, key: &str) -> Result<&Stored> {
         match self.by_key.get(key) {
             Some(&i) => Ok(&self.mail[i]),
-            None => Err(Error("there is no such message".into())),
+            None => Err(Error::from("there is no such message")),
         }
     }
 }

@@ -19,7 +19,7 @@ pub use cml::noun::{
     Attachment, Automatic, Correspondent, Flag, Folder, FolderRole, ListMark, Message,
 };
 pub use jiff::tz::TimeZone;
-pub use jmap::{Jmap, refused};
+pub use jmap::Jmap;
 pub use memory::{Memory, Stored, discarded};
 pub use text::html_to_text;
 
@@ -27,8 +27,29 @@ use cml::convention::id::AnyId;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
+/// A sentence to show, and whether it says that the server refused the sign-in.
 #[derive(Debug)]
-pub struct Error(pub String);
+pub struct Error(pub String, bool);
+
+impl Error {
+    /// Whether the server refused the sign-in itself (401), so that a caller with a token can renew
+    /// it. A kind of its own: a text that reads the same is not one.
+    pub fn is_refused(&self) -> bool {
+        self.1
+    }
+}
+
+impl From<String> for Error {
+    fn from(text: String) -> Error {
+        Error(text, false)
+    }
+}
+
+impl From<&str> for Error {
+    fn from(text: &str) -> Error {
+        Error(text.to_owned(), false)
+    }
+}
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -281,7 +302,7 @@ pub(crate) fn month_name(m: i32) -> String {
 
 /// The first instant of a month in a zone.
 pub(crate) fn month_start(m: i32, zone: Option<&TimeZone>) -> Result<Instant> {
-    let bad = || Error("a month outside the calendar".into());
+    let bad = || Error::from("a month outside the calendar");
     let day = jiff::civil::Date::new(
         i16::try_from(m.div_euclid(12)).map_err(|_| bad())?,
         i8::try_from(m.rem_euclid(12) + 1).map_err(|_| bad())?,
