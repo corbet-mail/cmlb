@@ -229,6 +229,9 @@ pub struct FolderInfo {
 
 /// Reading one account's mail. `key` is a [`Hit::handle`] or a message id in its text form.
 pub trait MailStore {
+    /// Forget cached folder metadata and keep the next folder read for the rest of this question.
+    fn begin_question(&mut self) {}
+
     fn folders(&mut self) -> Result<Vec<FolderInfo>>;
 
     /// Newest first.
@@ -384,6 +387,140 @@ pub(crate) fn is_forward(subject: &str) -> bool {
     ["fwd:", "fw:", "wg:", "tr:"]
         .iter()
         .any(|p| s.starts_with(p))
+}
+
+pub(crate) fn clean_message_id(id: &str) -> &str {
+    id.trim().trim_start_matches('<').trim_end_matches('>')
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let si = s.char_indices();
+    let mut pi = prefix.chars();
+    let mut pnext = pi.next();
+    for (idx, sc) in si {
+        if pnext.is_none() {
+            return Some(&s[idx..]);
+        }
+        for lc in sc.to_lowercase() {
+            if pnext != Some(lc) {
+                return None;
+            }
+            pnext = pi.next();
+        }
+    }
+    pnext.is_none().then_some("")
+}
+
+fn normalize_subject(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn strip_one_reply_prefix(s: &str) -> Option<&str> {
+    let s = s.trim_start();
+    for tag in ["re", "aw", "sv", "antw", "réf", "ref"] {
+        let Some(rest) = strip_prefix_ci(s, tag) else {
+            continue;
+        };
+        if let Some(after) = rest.strip_prefix(':') {
+            return Some(after.trim_start());
+        }
+        if let Some(bracketed) = rest.strip_prefix('[') {
+            let digits = bracketed.bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0
+                && let Some(after) = bracketed[digits..].strip_prefix("]:")
+            {
+                return Some(after.trim_start());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn reply_subject(subject: &str) -> Option<String> {
+    let mut rest = subject.trim_start();
+    let mut stripped = false;
+    while let Some(next) = strip_one_reply_prefix(rest) {
+        rest = next;
+        stripped = true;
+    }
+    if !stripped {
+        return None;
+    }
+    let norm = normalize_subject(rest);
+    (!norm.is_empty()).then_some(norm)
+}
+
+pub(crate) fn base_subject(subject: &str) -> String {
+    let mut rest = subject.trim_start();
+    while let Some(next) = strip_one_reply_prefix(rest) {
+        rest = next;
+    }
+    normalize_subject(rest)
+}
+
+pub(crate) fn meeting_reply_subject(subject: &str) -> Option<String> {
+    let s = subject.trim_start();
+    for prefix in [
+        "accepted:",
+        "declined:",
+        "tentative:",
+        "zugesagt:",
+        "abgelehnt:",
+        "mit vorbehalt:",
+        "vorläufig:",
+        "accepté:",
+        "refusé:",
+        "provisoire:",
+    ] {
+        if let Some(rest) = strip_prefix_ci(s, prefix) {
+            let norm = normalize_subject(rest);
+            return (!norm.is_empty()).then_some(norm);
+        }
+    }
+    None
+}
+
+pub(crate) fn is_meeting_reply(subject: &str) -> bool {
+    meeting_reply_subject(subject).is_some()
+}
+
+pub(crate) fn meeting_invite_subject(subject: &str) -> String {
+    let mut rest = subject.trim_start();
+    while let Some(next) = strip_one_reply_prefix(rest) {
+        rest = next;
+    }
+    for prefix in [
+        "updated invitation:",
+        "invitation:",
+        "aktualisierte einladung:",
+        "einladung:",
+        "invite:",
+    ] {
+        if let Some(next) = strip_prefix_ci(rest, prefix) {
+            rest = next;
+            break;
+        }
+    }
+    normalize_subject(rest)
+}
+
+pub(crate) fn subject_answers(sent_subject: &str, reply_text: &str) -> bool {
+    if let Some(reply) = reply_subject(reply_text) {
+        let base = base_subject(sent_subject);
+        if !base.is_empty() && reply == base {
+            return true;
+        }
+    }
+    if let Some(meeting) = meeting_reply_subject(reply_text) {
+        let invite = meeting_invite_subject(sent_subject);
+        if !invite.is_empty() && meeting == invite {
+            return true;
+        }
+    }
+    false
 }
 
 /// The month of an instant in a zone, as `year * 12 + month - 1`.

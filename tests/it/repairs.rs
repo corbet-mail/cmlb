@@ -421,3 +421,144 @@ fn mail_that_arrives_while_count_reads_is_said() {
     let replies = store.replied(&[first.unwrap()]).unwrap();
     assert_eq!(replies.replied, [true]);
 }
+
+#[test]
+fn new_queries_and_answers_on_a_server() {
+    let Some(t) = tools("new_queries_and_answers_on_a_server") else {
+        return;
+    };
+    let server = Server::start(&t, "");
+    let client = server.client("one");
+    let fill = Fill {
+        client: &client,
+        account: client.account(OWNER).unwrap(),
+    };
+    let folders = mail::folders(&client, &fill.account).unwrap();
+    let role = |r: &str| folders.by_role(r).unwrap().id.clone();
+    let (inbox, sent, junk) = (role("inbox"), role("sent"), role("junk"));
+    let archive = fill.folder("Archive", None);
+    let sent_mail = |key: &str, to: &str, at: &str, subject: &str| {
+        fill.put(
+            &sent,
+            key,
+            at,
+            &format!("From: {OWNER}\r\nTo: {to}\r\nSubject: {subject}"),
+            "Please confirm.",
+        );
+    };
+    sent_mail("s1", "a.work@example.test", "2026-05-01T09:00:00Z", "Roof");
+    fill.put(
+        &inbox,
+        "r1",
+        "2026-05-02T09:00:00Z",
+        &format!("From: a.home@example.test\r\nTo: {OWNER}\r\nSubject: Re: Roof"),
+        "Confirmed.",
+    );
+    sent_mail("s2", "b@example.test", "2026-05-03T09:00:00Z", "Contract");
+    fill.put(
+        &archive,
+        "r2",
+        "2026-05-04T09:00:00Z",
+        &format!(
+            "From: b@example.test\r\nTo: {OWNER}\r\nSubject: Signed\r\nIn-Reply-To: <s2@mail.test>"
+        ),
+        "Signed copy.",
+    );
+    sent_mail(
+        "s3",
+        "c@example.test",
+        "2026-05-05T09:00:00Z",
+        "Invitation: Design review",
+    );
+    fill.put(
+        &inbox,
+        "r3",
+        "2026-05-06T09:00:00Z",
+        &format!(
+            "From: c@example.test\r\nTo: {OWNER}\r\nSubject: Accepted: Design review\r\nAuto-Submitted: auto-generated"
+        ),
+        "Accepted.",
+    );
+    sent_mail("s4", "d@example.test", "2026-05-07T09:00:00Z", "Invoice");
+    fill.put(
+        &inbox,
+        "r4",
+        "2026-05-07T09:05:00Z",
+        &format!(
+            "From: mailer@example.test\r\nTo: {OWNER}\r\nSubject: Delivery status\r\nIn-Reply-To: <s4@mail.test>\r\nAuto-Submitted: auto-generated"
+        ),
+        "Deferred.",
+    );
+    sent_mail("s5", "e@example.test", "2026-05-08T09:00:00Z", "Hello");
+    fill.put(
+        &junk,
+        "r5",
+        "2026-05-08T10:00:00Z",
+        &format!(
+            "From: e@example.test\r\nTo: {OWNER}\r\nSubject: Re: Hello\r\nIn-Reply-To: <s5@mail.test>"
+        ),
+        "Spam reply.",
+    );
+    fill.put(
+        &inbox,
+        "l1",
+        "2026-05-09T09:00:00Z",
+        &format!("From: news@letters.example\r\nTo: {OWNER}\r\nSubject: Weekly\r\nList-Id: <news.letters.example>"),
+        "News.",
+    );
+    for who in [
+        "a.work@example.test",
+        "a.home@example.test",
+        "b@example.test",
+        "c@example.test",
+        "d@example.test",
+        "e@example.test",
+        "news@letters.example",
+    ] {
+        indexed(
+            &client,
+            &fill.account,
+            json!({"operator": "OR", "conditions": [{"from": who}, {"to": who}]}),
+            1,
+        );
+    }
+
+    let mut store = Jmap::connect(&server.login("one"), OWNER).unwrap();
+    let sent_q = Query {
+        folder: Some("sent".into()),
+        ..Query::default()
+    };
+    let mut sent_hits = store.search(&sent_q, 0, 20).unwrap().items;
+    sent_hits.sort_by(|a, b| a.message.message_id.cmp(&b.message.message_id));
+    assert_eq!(sent_hits.len(), 5);
+    assert_eq!(
+        store.answered_by_others(&sent_hits).unwrap(),
+        vec![true, true, true, false, false]
+    );
+    let thread = store.thread_by_id(&sent_hits[0].thread).unwrap();
+    assert!(!thread.is_empty());
+    assert!(store.thread_by_id("no-such-thread").is_err());
+
+    let recipients = store.count(&sent_q, Group::Recipient).unwrap();
+    assert_eq!(recipients.groups.len(), 5);
+    let years = store.count(&Query::default(), Group::Year).unwrap();
+    assert_eq!(years.groups.len(), 1);
+    assert_eq!(years.groups[0].key, "2026");
+
+    let only_lists = Query {
+        lists: Some(true),
+        ..Query::default()
+    };
+    let no_lists = Query {
+        lists: Some(false),
+        ..Query::default()
+    };
+    assert_eq!(store.search(&only_lists, 0, 20).unwrap().total, 1);
+    assert_eq!(store.search(&no_lists, 0, 20).unwrap().total, 9);
+
+    let with = Query {
+        with: vec!["a.work@example.test".into(), "a.home@example.test".into()],
+        ..Query::default()
+    };
+    assert_eq!(store.search(&with, 0, 20).unwrap().total, 2);
+}

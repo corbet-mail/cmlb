@@ -321,40 +321,39 @@ impl MailStore for Memory {
     }
 
     fn answered_by_others(&mut self, hits: &[Hit]) -> Result<Vec<bool>> {
-        let sent: Vec<_> = self
+        let mut excluded: Vec<_> = self
             .folders
             .iter()
             .filter(|f| matches!(role(f), Some(FolderRole::Sent | FolderRole::Drafts)))
             .map(|f| f.id)
             .collect();
+        excluded.extend(discarded(self.folders.iter()));
         Ok(hits
             .iter()
             .map(|h| {
                 let m = &h.message;
-                let id = m.message_id.as_ref();
+                let id = m.message_id.as_deref().map(clean_message_id);
                 let mine: Vec<String> = m.from.iter().map(address_of).collect();
-                let asked: Vec<String> =
-                    m.to.iter()
-                        .chain(&m.cc)
-                        .chain(&m.bcc)
-                        .map(address_of)
-                        .collect();
                 self.mail.iter().any(|s| {
                     let r = &s.message;
-                    if r.folders.iter().any(|f| sent.contains(f))
+                    let auto = r.automatic.as_ref().and_then(|a| a.known());
+                    if r.folders.iter().any(|f| excluded.contains(f))
+                        || flag(r, Flag::Draft)
                         || r.from.iter().any(|c| mine.contains(&address_of(c)))
-                        || r.automatic.as_ref().and_then(|a| a.known()) == Some(&Automatic::Replied)
+                        || is_forward(&r.subject)
+                        || auto == Some(&Automatic::Replied)
+                        || (auto == Some(&Automatic::Generated) && !is_meeting_reply(&r.subject))
                     {
                         return false;
                     }
                     id.is_some_and(|id| {
-                        r.in_reply_to.as_ref() == Some(id) || s.references.contains(id)
-                    }) || (!h.thread.is_empty()
-                        && s.thread == h.thread
-                        && !h.undated
+                        r.in_reply_to.as_deref().map(clean_message_id) == Some(id)
+                            || s.references.iter().any(|x| clean_message_id(x) == id)
+                    }) || (!h.undated
                         && !s.undated
                         && r.received_at > m.received_at
-                        && r.from.iter().any(|c| asked.contains(&address_of(c))))
+                        && ((!h.thread.is_empty() && s.thread == h.thread)
+                            || subject_answers(&m.subject, &r.subject)))
                 })
             })
             .collect())

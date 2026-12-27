@@ -9,9 +9,9 @@ use crate::memory::{discarded, is_folder};
 use crate::text::read_html;
 use crate::*;
 use cml::convention::id::Id;
-use cmll::{AccountId, Call, Client, Login, Value, capability, mail};
+use cmll::{AccountId, Call, Client, Login, Value, capability};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const USING: &[&str] = &[capability::CORE, capability::MAIL];
 /// The most of one body part the server is asked for.
@@ -58,6 +58,7 @@ pub struct Jmap {
     /// The account's name: part of every id.
     name: String,
     folders: Option<Vec<(String, Folder)>>,
+    pinned: bool,
     /// Ids already looked up: id to handle.
     known: HashMap<String, String>,
 }
@@ -72,6 +73,7 @@ impl Jmap {
             account: id,
             name: account.to_owned(),
             folders: None,
+            pinned: false,
             known: HashMap::new(),
         })
     }
@@ -93,39 +95,88 @@ impl Jmap {
         more
     }
 
+    /// Reads all folders and their counts in one `Mailbox/get`, building full paths from `parentId`.
+    fn fetch_folders(&mut self) -> Result<Vec<FolderInfo>> {
+        let owner = cml::noun::Owner::Mailbox(Id::from(stable_id("mailbox", &self.name, "")));
+        let got = self
+            .client
+            .get_all(
+                &self.account,
+                "Mailbox",
+                &[
+                    "id",
+                    "name",
+                    "parentId",
+                    "role",
+                    "totalEmails",
+                    "unreadEmails",
+                ],
+            )
+            .map_err(failed)?;
+        let by_id: HashMap<&str, (&str, Option<&str>)> = got
+            .list
+            .iter()
+            .filter_map(|m| {
+                let id = m["id"].as_str()?;
+                let name = m["name"].as_str().unwrap_or_default();
+                let parent = m["parentId"].as_str();
+                Some((id, (name, parent)))
+            })
+            .collect();
+        let mut cached = Vec::with_capacity(got.list.len());
+        let mut infos = Vec::with_capacity(got.list.len());
+        for m in &got.list {
+            let Some(server_id) = m["id"].as_str() else {
+                continue;
+            };
+            let mut path = Vec::new();
+            let mut seen = HashSet::new();
+            let mut cur = Some(server_id);
+            while let Some(id) = cur {
+                if !seen.insert(id) {
+                    break;
+                }
+                let Some((name, parent)) = by_id.get(id).copied() else {
+                    break;
+                };
+                path.push(name.to_owned());
+                cur = parent;
+            }
+            path.reverse();
+            let role = m["role"]
+                .as_str()
+                .and_then(|r| serde_json::from_value::<FolderRole>(json!(r)).ok());
+            let id = Id::from(stable_id("folder", &self.name, &path.join("\0")));
+            let folder = Folder {
+                id,
+                owner,
+                role: role.map(Into::into),
+                path,
+            };
+            infos.push(FolderInfo {
+                folder: folder.clone(),
+                total: m["totalEmails"].as_u64().unwrap_or(0) as usize,
+                unread: m["unreadEmails"].as_u64().unwrap_or(0) as usize,
+            });
+            cached.push((server_id.to_owned(), folder));
+        }
+        self.folders = Some(cached);
+        Ok(infos)
+    }
+
     /// The folders, server id and folder: read at the start of every question (see `renew`), so that a
     /// long-running caller sees new, moved and renamed ones.
     fn tree(&mut self) -> Result<&[(String, Folder)]> {
         if self.folders.is_none() {
-            let owner = cml::noun::Owner::Mailbox(Id::from(stable_id("mailbox", &self.name, "")));
-            let all = mail::folders(&self.client, &self.account).map_err(failed)?;
-            let list = all
-                .list
-                .into_iter()
-                .map(|f| {
-                    let role = f
-                        .role
-                        .as_deref()
-                        .and_then(|r| serde_json::from_value::<FolderRole>(json!(r)).ok());
-                    let id = Id::from(stable_id("folder", &self.name, &f.path.join("\0")));
-                    (
-                        f.id,
-                        Folder {
-                            id,
-                            owner,
-                            role: role.map(Into::into),
-                            path: f.path,
-                        },
-                    )
-                })
-                .collect();
-            self.folders = Some(list);
+            self.fetch_folders()?;
         }
         Ok(self.folders.as_deref().expect("just read"))
     }
 
     fn renew(&mut self) {
-        self.folders = None;
+        if !self.pinned {
+            self.folders = None;
+        }
     }
 
     /// Junk, trash and what lies below them, as the server names them.
@@ -235,10 +286,19 @@ impl Jmap {
         mut each: impl FnMut(&Value),
     ) -> Result<BTreeSet<String>> {
         let size = self.page_size();
-        let pairs = (self.client.limits().max_calls_in_request / 2).max(1);
+        let max_pairs = (self.client.limits().max_calls_in_request / 2).max(1);
         let mut states = BTreeSet::new();
         let mut position = 0;
+        let mut known_total: Option<usize> = None;
         loop {
+            // Send only one pair before the total is known so small queries do not send empty gets.
+            let pairs = match known_total {
+                None => 1,
+                Some(total) => total
+                    .saturating_sub(position)
+                    .div_ceil(size)
+                    .clamp(1, max_pairs),
+            };
             let mut calls = Vec::new();
             for i in 0..pairs {
                 let query = format!("q{i}");
@@ -255,6 +315,7 @@ impl Jmap {
                     .flatten()
                     .for_each(&mut each);
                 let total = pair[0]["total"].as_u64().unwrap_or(0) as usize;
+                known_total = Some(total);
                 let got = pair[0]["ids"].as_array().map_or(0, Vec::len);
                 position += got;
                 if position >= total || got == 0 {
@@ -474,41 +535,23 @@ fn steady<T>(mut pass: impl FnMut() -> Result<(T, BTreeSet<String>)>) -> Result<
 }
 
 impl MailStore for Jmap {
+    fn begin_question(&mut self) {
+        self.folders = None;
+        self.pinned = true;
+    }
+
     fn folders(&mut self) -> Result<Vec<FolderInfo>> {
         self.renew();
-        let tree = self.tree()?.to_vec();
-        let got = self
-            .client
-            .get_all(
-                &self.account,
-                "Mailbox",
-                &["id", "totalEmails", "unreadEmails"],
-            )
-            .map_err(failed)?;
-        let number = |id: &str, key: &str| {
-            got.list
-                .iter()
-                .find(|m| m["id"] == id)
-                .and_then(|m| m[key].as_u64())
-                .unwrap_or(0) as usize
-        };
-        Ok(tree
-            .into_iter()
-            .map(|(id, folder)| FolderInfo {
-                folder,
-                total: number(&id, "totalEmails"),
-                unread: number(&id, "unreadEmails"),
-            })
-            .collect())
+        self.fetch_folders()
     }
 
     fn search(&mut self, query: &Query, offset: usize, limit: usize) -> Result<Found> {
         self.renew();
         let filter = self.filter(query)?;
-        let limit = limit.min(self.page_size());
         if let Some(only) = query.lists {
             return self.search_by_reading(&filter, only, offset, limit);
         }
+        let limit = limit.min(self.page_size());
         let back = json!({"resultOf": "q", "name": "Email/query", "path": "/ids"});
         let answers = self.call(&[
             self.query_call(&filter, offset, limit, false, "q"),
@@ -601,26 +644,40 @@ impl MailStore for Jmap {
     }
 
     fn answered_by_others(&mut self, hits: &[Hit]) -> Result<Vec<bool>> {
+        if hits.is_empty() {
+            return Ok(Vec::new());
+        }
         self.renew();
-        let drafts: Vec<String> = self
+        let mut excluded: Vec<String> = self
             .tree()?
             .iter()
-            .filter(|(_, f)| f.role.as_ref().and_then(|r| r.known()) == Some(&FolderRole::Drafts))
+            .filter(|(_, f)| {
+                matches!(
+                    f.role.as_ref().and_then(|r| r.known()),
+                    Some(FolderRole::Sent | FolderRole::Drafts)
+                )
+            })
             .map(|(i, _)| i.clone())
             .collect();
+        for id in self.left_out()? {
+            if !excluded.contains(&id) {
+                excluded.push(id);
+            }
+        }
         let owner = self.name.to_lowercase();
         let mut answered = vec![false; hits.len()];
         let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
         let mut by_thread: HashMap<&str, Vec<usize>> = HashMap::new();
         for (n, h) in hits.iter().enumerate() {
-            if let Some(id) = &h.message.message_id {
-                by_id.entry(id).or_default().push(n);
+            if let Some(id) = h.message.message_id.as_deref() {
+                by_id.entry(clean_message_id(id)).or_default().push(n);
             }
             if !h.thread.is_empty() {
                 by_thread.entry(&h.thread).or_default().push(n);
             }
         }
         let judge = |v: &Value, answered: &mut [bool]| {
+            let subject = v["subject"].as_str().unwrap_or_default();
             let from: Vec<String> = v["from"]
                 .as_array()
                 .into_iter()
@@ -628,23 +685,37 @@ impl MailStore for Jmap {
                 .filter_map(|a| a["email"].as_str())
                 .map(str::to_lowercase)
                 .collect();
-            let automatic = v[AUTO]
+            let auto = v[AUTO]
                 .as_str()
-                .is_some_and(|s| s.trim().to_ascii_lowercase().starts_with("auto-replied"));
-            if from.contains(&owner)
-                || drafts.iter().any(|d| v["mailboxIds"][d] == true)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_auto = auto.starts_with("auto-replied")
+                || (auto.starts_with("auto-generated") && !is_meeting_reply(subject));
+            if excluded.iter().any(|f| v["mailboxIds"][f] == true)
                 || v["keywords"]["$draft"] == true
-                || automatic
+                || from.contains(&owner)
+                || is_forward(subject)
+                || is_auto
             {
                 return;
             }
+            let not_self = |n: usize| {
+                !hits[n]
+                    .message
+                    .from
+                    .iter()
+                    .any(|c| from.contains(&address_of(c)))
+            };
             let named = ["inReplyTo", "references"]
                 .iter()
                 .flat_map(|k| v[*k].as_array().into_iter().flatten())
-                .filter_map(Value::as_str);
+                .filter_map(Value::as_str)
+                .map(clean_message_id);
             for id in named {
                 for &n in by_id.get(id).into_iter().flatten() {
-                    answered[n] = true;
+                    if not_self(n) {
+                        answered[n] = true;
+                    }
                 }
             }
             let Ok(at) = Instant::parse(v["receivedAt"].as_str().unwrap_or_default()) else {
@@ -652,65 +723,88 @@ impl MailStore for Jmap {
             };
             let thread = v["threadId"].as_str().unwrap_or_default();
             for &n in by_thread.get(thread).into_iter().flatten() {
-                let m = &hits[n].message;
-                answered[n] |= at > m.received_at
-                    && m.to
-                        .iter()
-                        .chain(&m.cc)
-                        .chain(&m.bcc)
-                        .any(|c| from.contains(&address_of(c)));
+                let h = &hits[n];
+                if !h.undated && at > h.message.received_at && not_self(n) {
+                    answered[n] = true;
+                }
+            }
+            if reply_subject(subject).is_some() || is_meeting_reply(subject) {
+                for (n, h) in hits.iter().enumerate() {
+                    if !answered[n]
+                        && !h.undated
+                        && at > h.message.received_at
+                        && not_self(n)
+                        && subject_answers(&h.message.subject, subject)
+                    {
+                        answered[n] = true;
+                    }
+                }
             }
         };
 
+        let mut seen: HashSet<String> = hits.iter().map(|h| h.handle.clone()).collect();
         let threads: Vec<&str> = by_thread
             .keys()
             .copied()
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        self.read_threads(&threads, |v| judge(v, &mut answered))?;
+        self.read_threads(&threads, &mut seen, |v| judge(v, &mut answered))?;
 
-        // an answer under another subject is in another thread: what each recipient of a mail still open
-        // has sent since is read for its references
-        let mut recipients: BTreeMap<String, Instant> = BTreeMap::new();
-        for (h, _) in hits.iter().zip(&answered).filter(|(_, done)| !**done) {
-            let m = &h.message;
-            if m.message_id.is_none() {
-                continue;
-            }
-            for who in
-                m.to.iter()
-                    .chain(&m.cc)
-                    .chain(&m.bcc)
-                    .take(20)
-                    .map(address_of)
-            {
-                if who.contains('@') && who != owner {
-                    let since = recipients.entry(who).or_insert(m.received_at);
-                    *since = (*since).min(m.received_at);
-                }
-            }
+        // an answer from another address or without In-Reply-To may be in another thread
+        let earliest_open = hits
+            .iter()
+            .zip(&answered)
+            .filter(|(h, done)| !**done && !h.undated)
+            .map(|(h, _)| h.message.received_at)
+            .min();
+        if let Some(earliest) = earliest_open {
+            // a day of room for a clock that is off
+            let since = Instant::from_unix_ms(earliest.unix_ms() - 86_400_000).unwrap_or(earliest);
+            let filter = if excluded.is_empty() {
+                json!({"after": utc(since)})
+            } else {
+                json!({"operator": "AND", "conditions": [
+                    {"after": utc(since)},
+                    {"inMailboxOtherThan": excluded},
+                ]})
+            };
+            self.read_matching(&[filter], &mut seen, |v| judge(v, &mut answered))?;
         }
-        let filters: Vec<Value> = recipients
-            .into_iter()
-            .map(|(who, since)| {
-                // a day of room for a clock that is off
-                let since = Instant::from_unix_ms(since.unix_ms() - 86_400_000).unwrap_or(since);
-                json!({"operator": "AND", "conditions": [{"from": who}, {"after": utc(since)}]})
-            })
-            .collect();
-        self.read_matching(&filters, |v| judge(v, &mut answered))?;
         Ok(answered)
     }
 
     fn texts(&mut self, handles: &[String]) -> Result<Vec<Option<Text>>> {
+        if handles.is_empty() {
+            return Ok(Vec::new());
+        }
         let handles: Vec<String> = handles
             .iter()
             .map(|h| self.handle(h))
             .collect::<Result<_>>()?;
+        let chunk = self.page_size().min(50);
+        let max_calls = self.client.limits().max_calls_in_request.max(1);
+        let calls: Vec<Call> = handles
+            .chunks(chunk)
+            .enumerate()
+            .map(|(i, some)| {
+                let args = self.args(json!({
+                    "ids": some,
+                    "properties": ["id", "textBody", "bodyValues"],
+                    "fetchTextBodyValues": true,
+                    "maxBodyValueBytes": BODY_BYTES,
+                }));
+                Call::new("Email/get", args, i.to_string())
+            })
+            .collect();
         let mut found = HashMap::new();
-        for some in handles.chunks(self.page_size().min(50)) {
-            found.extend(self.bodies(some, Some(BODY_BYTES))?);
+        for batch in calls.chunks(max_calls) {
+            for answer in self.call(batch)? {
+                for v in answer["list"].as_array().into_iter().flatten() {
+                    let id = v["id"].as_str().unwrap_or_default().to_owned();
+                    found.insert(id, body_text(v));
+                }
+            }
         }
         handles
             .iter()
@@ -786,6 +880,7 @@ impl MailStore for Jmap {
             owner,
         };
 
+        let mut seen: HashSet<String> = hits.iter().map(|h| h.handle.clone()).collect();
         // the threads of the mails not yet answered: where the server puts most replies
         let open: BTreeSet<&str> = hits
             .iter()
@@ -794,7 +889,7 @@ impl MailStore for Jmap {
             .map(|(h, _)| h.thread.as_str())
             .collect();
         let open: Vec<&str> = open.into_iter().collect();
-        self.read_threads(&open, |v| judge.read(v, &mut replied))?;
+        self.read_threads(&open, &mut seen, |v| judge.read(v, &mut replied))?;
 
         // a reply under another subject is in another thread, and the server searches no header: the
         // owner's mail to the sender, since the mail came, is read for its references
@@ -823,7 +918,7 @@ impl MailStore for Jmap {
                 ]})
             })
             .collect();
-        self.read_matching(&filters, |v| judge.read(v, &mut replied))?;
+        self.read_matching(&filters, &mut seen, |v| judge.read(v, &mut replied))?;
         Ok(Replies {
             replied,
             marks_only,
@@ -833,6 +928,7 @@ impl MailStore for Jmap {
 
 /// What is read of a message that may be a reply.
 const REPLY_PROPERTIES: &[&str] = &[
+    "id",
     "threadId",
     "mailboxIds",
     "keywords",
@@ -907,24 +1003,110 @@ impl Judge<'_> {
 
 impl Jmap {
     /// Every message of these threads, with what tells a reply.
-    fn read_threads(&mut self, threads: &[&str], mut each: impl FnMut(&Value)) -> Result<()> {
-        for some in threads.chunks(self.page_size()) {
-            let args = self.args(json!({"ids": some}));
-            let answers = self.call(&[Call::new("Thread/get", args, "t")])?;
-            let ids: Vec<&str> = answers[0]["list"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .flat_map(|t| t["emailIds"].as_array().into_iter().flatten())
-                .filter_map(Value::as_str)
-                .collect();
-            let calls: Vec<Call> = ids
-                .chunks(self.page_size())
+    fn read_threads(
+        &mut self,
+        threads: &[&str],
+        skip: &mut HashSet<String>,
+        mut each: impl FnMut(&Value),
+    ) -> Result<()> {
+        if threads.is_empty() {
+            return Ok(());
+        }
+        let size = self.page_size();
+        let max_calls = self.client.limits().max_calls_in_request.max(1);
+        let mut ids = Vec::new();
+        for batch in threads.chunks(size).collect::<Vec<_>>().chunks(max_calls) {
+            let calls: Vec<Call> = batch
+                .iter()
                 .enumerate()
-                .map(|(i, ids)| self.get_call(json!(ids), REPLY_PROPERTIES, &i.to_string()))
+                .map(|(i, some)| {
+                    Call::new(
+                        "Thread/get",
+                        self.args(json!({"ids": some})),
+                        i.to_string(),
+                    )
+                })
                 .collect();
-            for calls in calls.chunks(self.client.limits().max_calls_in_request) {
-                for answer in self.call(calls)? {
+            for answer in self.call(&calls)? {
+                for id in answer["list"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|t| t["emailIds"].as_array().into_iter().flatten())
+                    .filter_map(Value::as_str)
+                {
+                    if skip.insert(id.to_owned()) {
+                        ids.push(id.to_owned());
+                    }
+                }
+            }
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let calls: Vec<Call> = ids
+            .chunks(size)
+            .enumerate()
+            .map(|(i, ids)| self.get_call(json!(ids), REPLY_PROPERTIES, &i.to_string()))
+            .collect();
+        for calls in calls.chunks(max_calls) {
+            for answer in self.call(calls)? {
+                answer["list"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .for_each(&mut each);
+            }
+        }
+        Ok(())
+    }
+
+    /// Every message matching any of these filters, several filters to a request.
+    fn read_matching(
+        &mut self,
+        filters: &[Value],
+        skip: &mut HashSet<String>,
+        mut each: impl FnMut(&Value),
+    ) -> Result<()> {
+        if filters.is_empty() {
+            return Ok(());
+        }
+        let size = self.page_size();
+        let max_calls = self.client.limits().max_calls_in_request.max(1);
+        let mut ids = Vec::new();
+        let mut overflow = Vec::new();
+        for some in filters.chunks(max_calls) {
+            let calls: Vec<Call> = some
+                .iter()
+                .enumerate()
+                .map(|(i, filter)| self.query_call(filter, 0, size, false, &format!("q{i}")))
+                .collect();
+            for (filter, answer) in some.iter().zip(self.call(&calls)?) {
+                let found: Vec<&str> = answer["ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                if (answer["total"].as_u64().unwrap_or(0) as usize) > found.len() {
+                    overflow.push(filter);
+                    continue;
+                }
+                for id in found {
+                    if skip.insert(id.to_owned()) {
+                        ids.push(id.to_owned());
+                    }
+                }
+            }
+        }
+        if !ids.is_empty() {
+            let calls: Vec<Call> = ids
+                .chunks(size)
+                .enumerate()
+                .map(|(i, chunk)| self.get_call(json!(chunk), REPLY_PROPERTIES, &i.to_string()))
+                .collect();
+            for chunk in calls.chunks(max_calls) {
+                for answer in self.call(chunk)? {
                     answer["list"]
                         .as_array()
                         .into_iter()
@@ -933,33 +1115,13 @@ impl Jmap {
                 }
             }
         }
-        Ok(())
-    }
-
-    /// Every message matching any of these filters, several filters to a request.
-    fn read_matching(&mut self, filters: &[Value], mut each: impl FnMut(&Value)) -> Result<()> {
-        let size = self.page_size();
-        let pairs = (self.client.limits().max_calls_in_request / 2).max(1);
-        for some in filters.chunks(pairs) {
-            let mut calls = Vec::new();
-            for (i, filter) in some.iter().enumerate() {
-                let query = format!("q{i}");
-                calls.push(self.query_call(filter, 0, size, false, &query));
-                let back = json!({"resultOf": query, "name": "Email/query", "path": "/ids"});
-                calls.push(self.get_call(back, REPLY_PROPERTIES, &format!("g{i}")));
-            }
-            for (filter, pair) in some.iter().zip(self.call(&calls)?.chunks(2)) {
-                let got = pair[1]["list"].as_array().map_or(0, Vec::len);
-                if (pair[0]["total"].as_u64().unwrap_or(0) as usize) > got {
-                    self.scan(filter, REPLY_PROPERTIES, &mut each)?;
-                    continue;
+        for filter in overflow {
+            self.scan(filter, REPLY_PROPERTIES, |v| {
+                let id = v["id"].as_str().unwrap_or_default();
+                if skip.insert(id.to_owned()) {
+                    each(v);
                 }
-                pair[1]["list"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .for_each(&mut each);
-            }
+            })?;
         }
         Ok(())
     }
@@ -1009,6 +1171,38 @@ impl Jmap {
         offset: usize,
         limit: usize,
     ) -> Result<Found> {
+        if limit > self.page_size() {
+            let ((mut found, state, looked_at), changed) = steady(|| {
+                let mut found = Vec::new();
+                let mut looked_at = 0;
+                let states = self.scan(filter, PROPERTIES, |v| {
+                    looked_at += 1;
+                    if v[LIST_ID].is_string() == only_lists {
+                        let at = v["receivedAt"].as_str().unwrap_or_default().to_owned();
+                        let id = v["id"].as_str().unwrap_or_default().to_owned();
+                        found.push((at, id, v.clone()));
+                    }
+                })?;
+                let state = states.last().cloned().unwrap_or_default();
+                Ok(((found, state, looked_at), states))
+            })?;
+            found.sort_by(|a, b| (&b.0, &b.1).cmp(&(&a.0, &a.1)));
+            let total = found.len();
+            let items = found
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .map(|(_, _, v)| self.hit(&v))
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(Found {
+                items,
+                total,
+                state,
+                changed,
+                undated: 0,
+                looked_at,
+            });
+        }
         let ((mut ids, state, looked_at), changed) = steady(|| {
             let mut ids = Vec::new();
             let mut looked_at = 0;
@@ -1030,6 +1224,16 @@ impl Jmap {
             .take(limit)
             .map(|(_, i)| i)
             .collect();
+        if page.is_empty() {
+            return Ok(Found {
+                items: Vec::new(),
+                total,
+                state,
+                changed,
+                undated: 0,
+                looked_at,
+            });
+        }
         let answers = self.call(&[self.get_call(json!(page), PROPERTIES, "g")])?;
         let mut items = self.hits(&answers[0]["list"])?;
         items.sort_by_key(|h| page.iter().position(|i| *i == h.handle));

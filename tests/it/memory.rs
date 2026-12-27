@@ -197,7 +197,7 @@ fn answered_by_others_catches_replies_and_ignores_auto_and_self() {
                 received_at: received,
                 subject: subject.into(),
                 size: 10,
-                flags: vec![],
+                flags: Default::default(),
                 list: None,
                 automatic: auto.map(Into::into),
                 in_reply_to: in_reply_to.map(str::to_owned),
