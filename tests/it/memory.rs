@@ -152,3 +152,281 @@ fn the_stand_in_matches_words_and_keeps_unknown_dates_apart() {
         ("unknown", 1)
     );
 }
+
+#[test]
+fn answered_by_others_catches_replies_and_ignores_auto_and_self() {
+    let inbox = folder(FolderRole::Inbox, "Inbox");
+    let sent = folder(FolderRole::Sent, "Sent");
+    let archive = Folder {
+        id: Id::from(stable_id("folder", contract::OWNER, "Archive")),
+        owner: inbox.owner,
+        role: Some(FolderRole::Archive.into()),
+        path: vec!["Archive".into()],
+    };
+    let junk = folder(FolderRole::Junk, "Junk");
+    let make = |n: usize,
+                f: &Folder,
+                thread: &str,
+                from: &str,
+                to: &str,
+                at: &str,
+                subject: &str,
+                in_reply_to: Option<&str>,
+                auto: Option<Automatic>| {
+        let received = Instant::parse(at).unwrap();
+        let mid = format!("k{n}@example.test");
+        Stored {
+            message: Message {
+                id: Id::from(message_id(
+                    contract::OWNER,
+                    Some(&mid),
+                    received,
+                    10,
+                    subject,
+                )),
+                owner: inbox.owner,
+                message_id: Some(mid),
+                thread: Id::from(stable_id("thread", contract::OWNER, thread)),
+                folders: [f.id].into_iter().collect(),
+                from: vec![correspondent(None, from)],
+                to: vec![correspondent(None, to)],
+                cc: vec![],
+                bcc: vec![],
+                reply_to: vec![],
+                sent_at: None,
+                received_at: received,
+                subject: subject.into(),
+                size: 10,
+                flags: vec![],
+                list: None,
+                automatic: auto.map(Into::into),
+                in_reply_to: in_reply_to.map(str::to_owned),
+                attachments: vec![],
+            },
+            handle: format!("h{n}"),
+            thread: thread.into(),
+            text: None,
+            references: vec![],
+            undated: false,
+        }
+    };
+    let mail = vec![
+        // 0: answered from another address in the same thread without In-Reply-To
+        make(
+            0,
+            &sent,
+            "t0",
+            contract::OWNER,
+            "a.work@example.test",
+            "2026-05-01T09:00:00Z",
+            "Roof",
+            None,
+            None,
+        ),
+        make(
+            1,
+            &inbox,
+            "t0",
+            "a.home@example.test",
+            contract::OWNER,
+            "2026-05-02T09:00:00Z",
+            "Roof",
+            None,
+            None,
+        ),
+        // 2: answered in another thread with Re: and no In-Reply-To
+        make(
+            2,
+            &sent,
+            "t2",
+            contract::OWNER,
+            "b@example.test",
+            "2026-05-01T09:00:00Z",
+            "Proposal",
+            None,
+            None,
+        ),
+        make(
+            3,
+            &inbox,
+            "t3",
+            "b@example.test",
+            contract::OWNER,
+            "2026-05-02T09:00:00Z",
+            "Re: Proposal",
+            None,
+            None,
+        ),
+        // 4: answered in Archive
+        make(
+            4,
+            &sent,
+            "t4",
+            contract::OWNER,
+            "c@example.test",
+            "2026-05-01T09:00:00Z",
+            "Contract",
+            None,
+            None,
+        ),
+        make(
+            5,
+            &archive,
+            "t5",
+            "c@example.test",
+            contract::OWNER,
+            "2026-05-02T09:00:00Z",
+            "Signed",
+            Some("k4@example.test"),
+            None,
+        ),
+        // 6: meeting reply with Auto-Submitted: auto-generated
+        make(
+            6,
+            &sent,
+            "t6",
+            contract::OWNER,
+            "d@example.test",
+            "2026-05-01T09:00:00Z",
+            "Invitation: Design review",
+            None,
+            None,
+        ),
+        make(
+            7,
+            &inbox,
+            "t7",
+            "d@example.test",
+            contract::OWNER,
+            "2026-05-02T09:00:00Z",
+            "Accepted: Design review",
+            None,
+            Some(Automatic::Generated),
+        ),
+        // 8: unanswered: only an auto-generated bounce arrived
+        make(
+            8,
+            &sent,
+            "t8",
+            contract::OWNER,
+            "e@example.test",
+            "2026-05-01T09:00:00Z",
+            "Invoice",
+            None,
+            None,
+        ),
+        make(
+            9,
+            &inbox,
+            "t8",
+            "mailer@example.test",
+            contract::OWNER,
+            "2026-05-02T09:00:00Z",
+            "Delivery status",
+            Some("k8@example.test"),
+            Some(Automatic::Generated),
+        ),
+        // 10: unanswered: only owner's own alias follow-up in same thread
+        make(
+            10,
+            &sent,
+            "t10",
+            contract::OWNER,
+            "f@example.test",
+            "2026-05-01T09:00:00Z",
+            "Ping",
+            None,
+            None,
+        ),
+        make(
+            11,
+            &sent,
+            "t10",
+            "alias@example.test",
+            "f@example.test",
+            "2026-05-02T09:00:00Z",
+            "Ping again",
+            Some("k10@example.test"),
+            None,
+        ),
+        // 12: unanswered: junk reply does not count
+        make(
+            12,
+            &sent,
+            "t12",
+            contract::OWNER,
+            "g@example.test",
+            "2026-05-01T09:00:00Z",
+            "Hello",
+            None,
+            None,
+        ),
+        make(
+            13,
+            &junk,
+            "t12",
+            "g@example.test",
+            contract::OWNER,
+            "2026-05-02T09:00:00Z",
+            "Re: Hello",
+            Some("k12@example.test"),
+            None,
+        ),
+        // 14: unanswered: forward does not count
+        make(
+            14,
+            &sent,
+            "t14",
+            contract::OWNER,
+            "h@example.test",
+            "2026-05-01T09:00:00Z",
+            "Notes",
+            None,
+            None,
+        ),
+        make(
+            15,
+            &inbox,
+            "t14",
+            "h@example.test",
+            "other@example.test",
+            "2026-05-02T09:00:00Z",
+            "Fwd: Notes",
+            Some("k14@example.test"),
+            None,
+        ),
+        // 16: answered by another address in another thread with Re: and no In-Reply-To
+        make(
+            16,
+            &sent,
+            "t16",
+            contract::OWNER,
+            "i.work@example.test",
+            "2026-05-01T09:00:00Z",
+            "Budget",
+            None,
+            None,
+        ),
+        make(
+            17,
+            &inbox,
+            "t17",
+            "i.home@example.test",
+            contract::OWNER,
+            "2026-05-02T09:00:00Z",
+            "Re: Budget",
+            None,
+            None,
+        ),
+    ];
+    let mut store = Memory::new(vec![inbox, sent, archive, junk], mail);
+    let sent_hits: Vec<Hit> = ["h0", "h2", "h4", "h6", "h8", "h10", "h12", "h14", "h16"]
+        .iter()
+        .map(|h| store.get(h).unwrap())
+        .collect();
+    let got = store.answered_by_others(&sent_hits).unwrap();
+    assert_eq!(
+        got,
+        vec![true, true, true, true, false, false, false, false, true]
+    );
+}
