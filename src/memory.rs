@@ -34,21 +34,22 @@ fn all_in(needle: &[String], words: &HashSet<String>) -> bool {
     !needle.is_empty() && needle.iter().all(|w| words.contains(w))
 }
 
+/// The words of one correspondent's address and name.
+fn correspondent_words(c: &Correspondent) -> HashSet<String> {
+    let name = match c {
+        Correspondent::Party(cml::convention::party::Party::Unresolved { name, .. }) => {
+            name.as_deref()
+        }
+        _ => None,
+    };
+    let mut all: HashSet<String> = words(&address_of(c)).into_iter().collect();
+    all.extend(name.map(words).unwrap_or_default());
+    all
+}
+
 /// The words of one header's addresses and names.
 fn words_of(who: &[Correspondent]) -> HashSet<String> {
-    who.iter()
-        .flat_map(|c| {
-            let name = match c {
-                Correspondent::Party(cml::convention::party::Party::Unresolved {
-                    name, ..
-                }) => name.as_deref(),
-                _ => None,
-            };
-            let mut all = words(&address_of(c));
-            all.extend(name.map(words).unwrap_or_default());
-            all
-        })
-        .collect()
+    who.iter().flat_map(correspondent_words).collect()
 }
 
 fn flag(m: &Message, f: Flag) -> bool {
@@ -137,7 +138,7 @@ impl Memory {
                     .map(|f| f.id)
                     .collect();
                 if found.is_empty() {
-                    return Err(no_folder(self.folders.iter()));
+                    return Err(Error::from(NO_FOLDER));
                 }
                 Some(found)
             }
@@ -152,12 +153,14 @@ impl Memory {
         let text = wanted(&q.text);
         let people = |all: &[String]| all.iter().map(|p| words(p)).collect::<Vec<_>>();
         let (from, to, with) = (people(&q.from), people(&q.to), people(&q.with));
-        // whether any of the people asked for is in any of these headers; nobody asked for is no filter
+        // whether any of the people asked for matches any single correspondent in these headers
         let among = |people: &[Vec<String>], headers: &[&[Correspondent]]| {
             people.is_empty()
                 || headers.iter().any(|h| {
-                    let words = words_of(h);
-                    people.iter().any(|p| all_in(p, &words))
+                    h.iter().any(|c| {
+                        let words = correspondent_words(c);
+                        people.iter().any(|p| all_in(p, &words))
+                    })
                 })
         };
         let others = |s: &Stored| {
@@ -321,42 +324,103 @@ impl MailStore for Memory {
     }
 
     fn answered_by_others(&mut self, hits: &[Hit]) -> Result<Vec<bool>> {
-        let mut excluded: Vec<_> = self
+        if hits.is_empty() {
+            return Ok(Vec::new());
+        }
+        let excluded: Vec<_> = self
             .folders
             .iter()
             .filter(|f| matches!(role(f), Some(FolderRole::Sent | FolderRole::Drafts)))
             .map(|f| f.id)
             .collect();
-        excluded.extend(discarded(self.folders.iter()));
-        Ok(hits
-            .iter()
-            .map(|h| {
-                let m = &h.message;
-                let id = m.message_id.as_deref().map(clean_message_id);
-                let mine: Vec<String> = m.from.iter().map(address_of).collect();
-                self.mail.iter().any(|s| {
-                    let r = &s.message;
-                    let auto = r.automatic.as_ref().and_then(|a| a.known());
-                    if r.folders.iter().any(|f| excluded.contains(f))
-                        || flag(r, Flag::Draft)
-                        || r.from.iter().any(|c| mine.contains(&address_of(c)))
-                        || is_forward(&r.subject)
-                        || auto == Some(&Automatic::Replied)
-                        || (auto == Some(&Automatic::Generated) && !is_meeting_reply(&r.subject))
-                    {
-                        return false;
+        let left_out = discarded(self.folders.iter());
+        let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut by_thread: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (n, h) in hits.iter().enumerate() {
+            if let Some(id) = h.message.message_id.as_deref() {
+                by_id.entry(clean_message_id(id)).or_default().push(n);
+            }
+            if !h.thread.is_empty() {
+                by_thread.entry(h.thread.as_str()).or_default().push(n);
+            }
+        }
+        let mut answered = vec![false; hits.len()];
+        for s in &self.mail {
+            let r = &s.message;
+            let auto = r.automatic.as_ref().and_then(|a| a.known());
+            if r.folders.iter().any(|f| excluded.contains(f))
+                || flag(r, Flag::Draft)
+                || is_forward(&r.subject)
+                || auto == Some(&Automatic::Replied)
+                || (auto == Some(&Automatic::Generated) && !is_meeting_reply(&r.subject))
+            {
+                continue;
+            }
+            let from: Vec<String> = r.from.iter().map(address_of).collect();
+            let not_self = |n: usize| {
+                !hits[n]
+                    .message
+                    .from
+                    .iter()
+                    .any(|c| from.contains(&address_of(c)))
+            };
+            let refs: Vec<&str> = r
+                .in_reply_to
+                .as_deref()
+                .into_iter()
+                .chain(s.references.iter().map(String::as_str))
+                .map(clean_message_id)
+                .filter(|id| !id.is_empty())
+                .collect();
+            let has_refs = !refs.is_empty();
+            for ref_id in refs {
+                for &n in by_id.get(ref_id).into_iter().flatten() {
+                    if not_self(n) {
+                        answered[n] = true;
                     }
-                    id.is_some_and(|id| {
-                        r.in_reply_to.as_deref().map(clean_message_id) == Some(id)
-                            || s.references.iter().any(|x| clean_message_id(x) == id)
-                    }) || (!h.undated
-                        && !s.undated
-                        && r.received_at > m.received_at
-                        && ((!h.thread.is_empty() && s.thread == h.thread)
-                            || subject_answers(&m.subject, &r.subject)))
-                })
-            })
-            .collect())
+                }
+            }
+            // Junk and trash count only when In-Reply-To or References names the message.
+            if r.folders.iter().any(|f| left_out.contains(f)) || s.undated {
+                continue;
+            }
+            let mut matched_thread = false;
+            if !s.thread.is_empty() {
+                for &n in by_thread.get(s.thread.as_str()).into_iter().flatten() {
+                    let h = &hits[n];
+                    if !h.undated && r.received_at > h.message.received_at && not_self(n) {
+                        answered[n] = true;
+                        matched_thread = true;
+                    }
+                }
+            }
+            if !has_refs
+                && !matched_thread
+                && (reply_subject(&r.subject).is_some() || is_meeting_reply(&r.subject))
+            {
+                let matches: Vec<usize> = hits
+                    .iter()
+                    .enumerate()
+                    .filter(|(n, h)| {
+                        !h.undated
+                            && r.received_at > h.message.received_at
+                            && not_self(*n)
+                            && subject_answers(&h.message.subject, &r.subject)
+                            && h.message
+                                .to
+                                .iter()
+                                .chain(&h.message.cc)
+                                .chain(&h.message.bcc)
+                                .any(|c| from.contains(&address_of(c)))
+                    })
+                    .map(|(n, _)| n)
+                    .collect();
+                if matches.len() == 1 {
+                    answered[matches[0]] = true;
+                }
+            }
+        }
+        Ok(answered)
     }
 
     fn texts(&mut self, handles: &[String]) -> Result<Vec<Option<Text>>> {

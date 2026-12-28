@@ -528,12 +528,12 @@ fn new_queries_and_answers_on_a_server() {
         folder: Some("sent".into()),
         ..Query::default()
     };
-    let mut sent_hits = store.search(&sent_q, 0, 20).unwrap().items;
+    let mut sent_hits = store.search(&sent_q, 0, 10).unwrap().items;
     sent_hits.sort_by(|a, b| a.message.message_id.cmp(&b.message.message_id));
     assert_eq!(sent_hits.len(), 5);
     assert_eq!(
         store.answered_by_others(&sent_hits).unwrap(),
-        vec![true, true, true, false, false]
+        vec![false, true, true, false, true]
     );
     let thread = store.thread_by_id(&sent_hits[0].thread).unwrap();
     assert!(!thread.is_empty());
@@ -561,4 +561,144 @@ fn new_queries_and_answers_on_a_server() {
         ..Query::default()
     };
     assert_eq!(store.search(&with, 0, 20).unwrap().total, 2);
+}
+
+#[test]
+fn explicit_junk_reply_answers_on_server() {
+    let Some(t) = tools("explicit_junk_reply_answers_on_server") else {
+        return;
+    };
+    let server = Server::start(&t, "");
+    let client = server.client("one");
+    let fill = Fill {
+        client: &client,
+        account: client.account(OWNER).unwrap(),
+    };
+    let folders = mail::folders(&client, &fill.account).unwrap();
+    let role = |r: &str| folders.by_role(r).unwrap().id.clone();
+    let (sent, junk, trash) = (role("sent"), role("junk"), role("trash"));
+    fill.put(
+        &sent,
+        "ej1",
+        "2026-05-01T09:00:00Z",
+        &format!("From: {OWNER}\r\nTo: alice@example.org\r\nSubject: Proposal"),
+        "Please reply.",
+    );
+    fill.put(
+        &junk,
+        "ejr1",
+        "2026-05-02T09:00:00Z",
+        &format!(
+            "From: alice@example.org\r\nTo: {OWNER}\r\nSubject: Re: Proposal\r\nIn-Reply-To: <ej1@mail.test>"
+        ),
+        "Yes.",
+    );
+    fill.put(
+        &sent,
+        "ej2",
+        "2026-05-01T10:00:00Z",
+        &format!("From: {OWNER}\r\nTo: bob@example.org\r\nSubject: Notes"),
+        "Here.",
+    );
+    fill.put(
+        &trash,
+        "ejr2",
+        "2026-05-02T10:00:00Z",
+        &format!(
+            "From: bob@example.org\r\nTo: {OWNER}\r\nSubject: Re: Notes\r\nReferences: <ej2@mail.test>"
+        ),
+        "Got it.",
+    );
+    fill.put(
+        &sent,
+        "ej3",
+        "2026-05-01T11:00:00Z",
+        &format!("From: {OWNER}\r\nTo: carol@example.org\r\nSubject: Offer"),
+        "Thoughts?",
+    );
+    fill.put(
+        &junk,
+        "ejr3",
+        "2026-05-02T11:00:00Z",
+        &format!("From: carol@example.org\r\nTo: {OWNER}\r\nSubject: Re: Offer"),
+        "Spam without reference.",
+    );
+    for who in ["alice@example.org", "bob@example.org", "carol@example.org"] {
+        indexed(
+            &client,
+            &fill.account,
+            json!({"operator": "OR", "conditions": [{"from": who}, {"to": who}]}),
+            1,
+        );
+    }
+    let mut store = Jmap::connect(&server.login("one"), OWNER).unwrap();
+    let sent_q = Query {
+        folder: Some("sent".into()),
+        ..Query::default()
+    };
+    let mut sent_hits = store.search(&sent_q, 0, 10).unwrap().items;
+    sent_hits.sort_by(|a, b| a.message.message_id.cmp(&b.message.message_id));
+    assert_eq!(sent_hits.len(), 3);
+    assert_eq!(
+        store.answered_by_others(&sent_hits).unwrap(),
+        vec![true, true, false]
+    );
+}
+
+#[test]
+fn large_thread_is_fetched_in_chunks() {
+    let Some(t) = tools("large_thread_is_fetched_in_chunks") else {
+        return;
+    };
+    let server = Server::start(&t, r#"{"maxGetResults":10,"maxQueryResults":10}"#);
+    let client = server.client("one");
+    let fill = Fill {
+        client: &client,
+        account: client.account(OWNER).unwrap(),
+    };
+    let inbox = mail::folders(&client, &fill.account)
+        .unwrap()
+        .by_role("inbox")
+        .unwrap()
+        .id
+        .clone();
+    for n in 0..15 {
+        let mut head = format!("From: alice@example.org\r\nTo: {OWNER}\r\nSubject: Long thread");
+        if n > 0 {
+            head.push_str(&format!("\r\nIn-Reply-To: <lt{}@mail.test>", n - 1));
+        }
+        let at = format!("2026-05-01T09:{n:02}:00Z");
+        fill.put(&inbox, &format!("lt{n}"), &at, &head, &format!("msg {n}"));
+    }
+    indexed(
+        &client,
+        &fill.account,
+        json!({"from": "alice@example.org"}),
+        15,
+    );
+    let mut store = Jmap::connect(&server.login("one"), OWNER).unwrap();
+    let one = store
+        .search(
+            &Query {
+                from: vec!["alice@example.org".into()],
+                ..Query::default()
+            },
+            0,
+            1,
+        )
+        .unwrap()
+        .items
+        .remove(0);
+    let by_handle = store.thread(&one.handle).unwrap();
+    let by_id = store.thread_by_id(&one.thread).unwrap();
+    assert_eq!(by_handle.len(), 15);
+    assert_eq!(by_id.len(), 15);
+    assert_eq!(
+        by_handle[0].message.message_id.as_deref(),
+        Some("lt0@mail.test")
+    );
+    assert_eq!(
+        by_handle[14].message.message_id.as_deref(),
+        Some("lt14@mail.test")
+    );
 }

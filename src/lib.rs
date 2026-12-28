@@ -311,19 +311,9 @@ pub fn message_id(
 pub(crate) const NO_MESSAGE: &str = "there is no such message; `id` takes the `id` of a row from `search` of the same `source`, or a `stable_id` from `show`";
 pub(crate) const NO_THREAD: &str = "there is no such thread; `thread` takes the `thread` of a row from `search` of the same `source`";
 
-/// Names the folders there are: the caller can then pick one.
-pub(crate) fn no_folder<'a>(folders: impl Iterator<Item = &'a Folder>) -> Error {
-    const NAMED: usize = 30;
-    let all: Vec<String> = folders.map(|f| path_text(&f.path)).collect();
-    let more = match all.len().saturating_sub(NAMED) {
-        0 => String::new(),
-        n => format!(" and {n} more (see `folders`)"),
-    };
-    let named = all[..all.len().min(NAMED)].join(", ");
-    Error::from(format!(
-        "there is no such folder; `folder` takes a role (inbox, sent) or one of these paths: {named}{more}"
-    ))
-}
+/// What to say when a folder name matches nothing; never echo untrusted folder names.
+pub(crate) const NO_FOLDER: &str =
+    "there is no such folder; `folder` takes a role (inbox, sent) or a path from `folders`";
 
 /// The address of a correspondent in lower case, or the text as written.
 pub fn address_of(who: &Correspondent) -> String {
