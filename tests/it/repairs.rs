@@ -702,3 +702,128 @@ fn large_thread_is_fetched_in_chunks() {
         Some("lt14@mail.test")
     );
 }
+
+#[test]
+fn explicit_reply_in_thread_answers_only_named_mail_on_server() {
+    let Some(t) = tools("explicit_reply_in_thread_answers_only_named_mail_on_server") else {
+        return;
+    };
+    let server = Server::start(&t, "");
+    let client = server.client("one");
+    let fill = Fill {
+        client: &client,
+        account: client.account(OWNER).unwrap(),
+    };
+    let folders = mail::folders(&client, &fill.account).unwrap();
+    let role = |r: &str| folders.by_role(r).unwrap().id.clone();
+    let (inbox, sent) = (role("inbox"), role("sent"));
+    fill.put(
+        &sent,
+        "er1",
+        "2026-05-01T09:00:00Z",
+        &format!("From: {OWNER}\r\nTo: alice@example.org\r\nSubject: Quote"),
+        "First.",
+    );
+    fill.put(
+        &sent,
+        "er2",
+        "2026-05-01T10:00:00Z",
+        &format!(
+            "From: {OWNER}\r\nTo: bob@example.org\r\nSubject: Quote\r\nIn-Reply-To: <er1@mail.test>"
+        ),
+        "Follow-up for Bob.",
+    );
+    fill.put(
+        &inbox,
+        "er3",
+        "2026-05-02T09:00:00Z",
+        &format!(
+            "From: alice@example.org\r\nTo: {OWNER}\r\nSubject: Re: Quote\r\nIn-Reply-To: <er1@mail.test>"
+        ),
+        "Reply to first.",
+    );
+    indexed(
+        &client,
+        &fill.account,
+        json!({"from": "alice@example.org"}),
+        1,
+    );
+    indexed(&client, &fill.account, json!({"to": "bob@example.org"}), 1);
+    let mut store = Jmap::connect(&server.login("one"), OWNER).unwrap();
+    let sent_q = Query {
+        folder: Some("sent".into()),
+        ..Query::default()
+    };
+    let mut sent_hits = store.search(&sent_q, 0, 10).unwrap().items;
+    sent_hits.sort_by(|a, b| a.message.message_id.cmp(&b.message.message_id));
+    assert_eq!(sent_hits.len(), 2);
+    assert_eq!(sent_hits[0].thread, sent_hits[1].thread);
+    assert_eq!(
+        store.answered_by_others(&sent_hits).unwrap(),
+        vec![true, false]
+    );
+    assert_eq!(
+        store
+            .answered_by_others(std::slice::from_ref(&sent_hits[1]))
+            .unwrap(),
+        vec![false]
+    );
+}
+
+#[test]
+fn filtered_subject_reply_stays_ambiguous_on_server() {
+    let Some(t) = tools("filtered_subject_reply_stays_ambiguous_on_server") else {
+        return;
+    };
+    let server = Server::start(&t, "");
+    let client = server.client("one");
+    let fill = Fill {
+        client: &client,
+        account: client.account(OWNER).unwrap(),
+    };
+    let folders = mail::folders(&client, &fill.account).unwrap();
+    let role = |r: &str| folders.by_role(r).unwrap().id.clone();
+    let (inbox, sent) = (role("inbox"), role("sent"));
+    fill.put(
+        &sent,
+        "fs1",
+        "2026-05-01T09:00:00Z",
+        &format!("From: {OWNER}\r\nTo: carol@example.org\r\nSubject: Order"),
+        "First order.",
+    );
+    fill.put(
+        &sent,
+        "fs2",
+        "2026-05-02T09:00:00Z",
+        &format!("From: {OWNER}\r\nTo: carol@example.org\r\nSubject: Order"),
+        "Second order.",
+    );
+    fill.put(
+        &inbox,
+        "fs3",
+        "2026-05-03T09:00:00Z",
+        &format!("From: carol@example.org\r\nTo: {OWNER}\r\nSubject: Re: Order"),
+        "Received.",
+    );
+    indexed(
+        &client,
+        &fill.account,
+        json!({"from": "carol@example.org"}),
+        1,
+    );
+    indexed(
+        &client,
+        &fill.account,
+        json!({"to": "carol@example.org"}),
+        2,
+    );
+    let mut store = Jmap::connect(&server.login("one"), OWNER).unwrap();
+    let filtered = Query {
+        folder: Some("sent".into()),
+        before: Some(Instant::parse("2026-05-02T00:00:00Z").unwrap()),
+        ..Query::default()
+    };
+    let hits = store.search(&filtered, 0, 10).unwrap().items;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(store.answered_by_others(&hits).unwrap(), vec![false]);
+}

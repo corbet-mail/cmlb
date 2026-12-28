@@ -694,20 +694,22 @@ impl MailStore for Jmap {
             return Ok(Vec::new());
         }
         self.renew();
-        let excluded: Vec<String> = self
-            .tree()?
+        let tree = self.tree()?;
+        let sent: Vec<String> = tree
             .iter()
-            .filter(|(_, f)| {
-                matches!(
-                    f.role.as_ref().and_then(|r| r.known()),
-                    Some(FolderRole::Sent | FolderRole::Drafts)
-                )
-            })
+            .filter(|(_, f)| f.role.as_ref().and_then(|r| r.known()) == Some(&FolderRole::Sent))
             .map(|(i, _)| i.clone())
             .collect();
+        let drafts: Vec<String> = tree
+            .iter()
+            .filter(|(_, f)| f.role.as_ref().and_then(|r| r.known()) == Some(&FolderRole::Drafts))
+            .map(|(i, _)| i.clone())
+            .collect();
+        let excluded: Vec<String> = sent.iter().chain(&drafts).cloned().collect();
         let discarded = self.left_out()?;
         let owner = self.name.to_lowercase();
         let mut answered = vec![false; hits.len()];
+        let mut tentative: Vec<SubjectReply> = Vec::new();
         let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
         let mut by_thread: HashMap<&str, Vec<usize>> = HashMap::new();
         for (n, h) in hits.iter().enumerate() {
@@ -718,7 +720,7 @@ impl MailStore for Jmap {
                 by_thread.entry(&h.thread).or_default().push(n);
             }
         }
-        let judge = |v: &Value, answered: &mut [bool]| {
+        let judge = |v: &Value, answered: &mut [bool], tentative: &mut Vec<SubjectReply>| {
             let subject = v["subject"].as_str().unwrap_or_default();
             let from: Vec<String> = v["from"]
                 .as_array()
@@ -763,6 +765,10 @@ impl MailStore for Jmap {
                     }
                 }
             }
+            // A reply that names a message answers only the named message(s).
+            if has_refs {
+                return;
+            }
             // Junk and trash count only when In-Reply-To or References names the message.
             if discarded.iter().any(|f| v["mailboxIds"][f] == true) {
                 return;
@@ -779,10 +785,7 @@ impl MailStore for Jmap {
                     matched_thread = true;
                 }
             }
-            if !has_refs
-                && !matched_thread
-                && (reply_subject(subject).is_some() || is_meeting_reply(subject))
-            {
+            if !matched_thread && (reply_subject(subject).is_some() || is_meeting_reply(subject)) {
                 let matches: Vec<usize> = hits
                     .iter()
                     .enumerate()
@@ -800,8 +803,13 @@ impl MailStore for Jmap {
                     })
                     .map(|(n, _)| n)
                     .collect();
-                if matches.len() == 1 {
-                    answered[matches[0]] = true;
+                if matches.len() == 1 && !answered[matches[0]] {
+                    tentative.push(SubjectReply {
+                        hit: matches[0],
+                        at,
+                        from,
+                        subject: subject.to_owned(),
+                    });
                 }
             }
         };
@@ -828,7 +836,7 @@ impl MailStore for Jmap {
             .into_iter()
             .collect();
         self.read_threads(&threads, &mut seen, |v| {
-            judge(v, &mut answered);
+            judge(v, &mut answered, &mut tentative);
             answered.iter().all(|a| *a)
         })?;
 
@@ -860,11 +868,12 @@ impl MailStore for Jmap {
                     json!({"operator": "AND", "conditions": conds})
                 })
                 .collect();
-            self.read_matching(&recipient_filters, &mut seen, |v| {
-                judge(v, &mut answered);
+            self.read_matching(&recipient_filters, REPLY_PROPERTIES, &mut seen, |v| {
+                judge(v, &mut answered, &mut tentative);
                 answered.iter().all(|a| *a)
             })?;
         }
+        self.resolve_subject_replies(hits, &sent, &drafts, &owner, &mut tentative, &mut answered)?;
 
         // Fall back to scanning incoming mail for explicit replies from an alternate address.
         let earliest_open = hits
@@ -887,10 +896,18 @@ impl MailStore for Jmap {
             self.scan_until(&filter, REPLY_PROPERTIES, |v| {
                 let id = v["id"].as_str().unwrap_or_default();
                 if seen.insert(id.to_owned()) {
-                    judge(v, &mut answered);
+                    judge(v, &mut answered, &mut tentative);
                 }
                 answered.iter().all(|a| *a)
             })?;
+            self.resolve_subject_replies(
+                hits,
+                &sent,
+                &drafts,
+                &owner,
+                &mut tentative,
+                &mut answered,
+            )?;
         }
         Ok(answered)
     }
@@ -1057,7 +1074,7 @@ impl MailStore for Jmap {
                 ]})
             })
             .collect();
-        self.read_matching(&filters, &mut seen, |v| {
+        self.read_matching(&filters, REPLY_PROPERTIES, &mut seen, |v| {
             judge.read(v, &mut replied);
             replied.iter().all(|r| *r)
         })?;
@@ -1083,6 +1100,29 @@ const REPLY_PROPERTIES: &[&str] = &[
     "references",
     AUTO,
 ];
+
+/// What is read of an own message when checking whether a subject-only reply is ambiguous.
+const OWN_PROPERTIES: &[&str] = &[
+    "id",
+    "messageId",
+    "mailboxIds",
+    "keywords",
+    "from",
+    "to",
+    "cc",
+    "bcc",
+    "subject",
+    "receivedAt",
+    AUTO,
+    PRECEDENCE,
+];
+
+struct SubjectReply {
+    hit: usize,
+    at: Instant,
+    from: Vec<String>,
+    subject: String,
+}
 
 /// Decides what one message of the server is a reply to.
 struct Judge<'a> {
@@ -1199,10 +1239,142 @@ impl Jmap {
         Ok(())
     }
 
+    /// Confirms tentative subject-only replies only when no other own message in the store fits.
+    fn resolve_subject_replies(
+        &mut self,
+        hits: &[Hit],
+        sent: &[String],
+        drafts: &[String],
+        owner: &str,
+        tentative: &mut Vec<SubjectReply>,
+        answered: &mut [bool],
+    ) -> Result<()> {
+        tentative.retain(|s| !answered[s.hit]);
+        if tentative.is_empty() {
+            return Ok(());
+        }
+        let mut own_addrs: BTreeSet<String> = BTreeSet::new();
+        if owner.contains('@') {
+            own_addrs.insert(owner.to_owned());
+        }
+        let mut recipients: BTreeMap<String, Instant> = BTreeMap::new();
+        for s in tentative.iter() {
+            for addr in hits[s.hit].message.from.iter().map(address_of) {
+                if addr.contains('@') {
+                    own_addrs.insert(addr);
+                }
+            }
+            for who in &s.from {
+                if who.contains('@') {
+                    let latest = recipients.entry(who.clone()).or_insert(s.at);
+                    *latest = (*latest).max(s.at);
+                }
+            }
+        }
+        let mut mine: Vec<Value> = sent.iter().map(|i| json!({"inMailbox": i})).collect();
+        mine.extend(own_addrs.iter().map(|a| json!({"from": a})));
+        let mut ambiguous = vec![false; tentative.len()];
+        if !mine.is_empty() && !recipients.is_empty() {
+            let mine = json!({"operator": "OR", "conditions": mine});
+            let filters: Vec<Value> = recipients
+                .into_iter()
+                .map(|(who, latest)| {
+                    // Add a second so truncating to whole UTC seconds cannot drop a candidate just before `latest`.
+                    let before = Instant::from_unix_ms(latest.unix_ms() + 1000).unwrap_or(latest);
+                    json!({"operator": "AND", "conditions": [
+                        mine,
+                        {"operator": "OR", "conditions": [{"to": who}, {"cc": who}, {"bcc": who}]},
+                        {"before": utc(before)},
+                    ]})
+                })
+                .collect();
+            let mut own_seen = HashSet::new();
+            let hits_from: Vec<Vec<String>> = tentative
+                .iter()
+                .map(|s| hits[s.hit].message.from.iter().map(address_of).collect())
+                .collect();
+            self.read_matching(&filters, OWN_PROPERTIES, &mut own_seen, |u| {
+                let auto = u[AUTO]
+                    .as_str()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let bulk = u[PRECEDENCE]
+                    .as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("bulk"));
+                if drafts.iter().any(|f| u["mailboxIds"][f] == true)
+                    || u["keywords"]["$draft"] == true
+                    || auto.starts_with("auto-generated")
+                    || auto.starts_with("auto-replied")
+                    || bulk
+                {
+                    return false;
+                }
+                let Ok(u_at) = Instant::parse(u["receivedAt"].as_str().unwrap_or_default()) else {
+                    return false;
+                };
+                let u_id = u["id"].as_str().unwrap_or_default();
+                let u_mid = u["messageId"][0]
+                    .as_str()
+                    .map(clean_message_id)
+                    .filter(|id| !id.is_empty());
+                let u_subject = u["subject"].as_str().unwrap_or_default();
+                let emails = |key: &str| -> Vec<String> {
+                    u[key]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|a| a["email"].as_str())
+                        .map(str::to_lowercase)
+                        .collect()
+                };
+                let u_from = emails("from");
+                let mut u_rcpts = emails("to");
+                u_rcpts.extend(emails("cc"));
+                u_rcpts.extend(emails("bcc"));
+                let u_in_sent = sent.iter().any(|f| u["mailboxIds"][f] == true);
+                for (i, s) in tentative.iter().enumerate() {
+                    if ambiguous[i] {
+                        continue;
+                    }
+                    let hit = &hits[s.hit];
+                    let hit_mid = hit
+                        .message
+                        .message_id
+                        .as_deref()
+                        .map(clean_message_id)
+                        .filter(|id| !id.is_empty());
+                    if u_id == hit.handle || (hit_mid.is_some() && u_mid == hit_mid) {
+                        continue;
+                    }
+                    let own = u_in_sent
+                        || u_from
+                            .iter()
+                            .any(|a| a == owner || hits_from[i].contains(a));
+                    if own
+                        && s.at > u_at
+                        && !u_from.iter().any(|a| s.from.contains(a))
+                        && subject_answers(u_subject, &s.subject)
+                        && u_rcpts.iter().any(|a| s.from.contains(a))
+                    {
+                        ambiguous[i] = true;
+                    }
+                }
+                ambiguous.iter().all(|a| *a)
+            })?;
+        }
+        for (s, amb) in tentative.drain(..).zip(ambiguous) {
+            if !amb {
+                answered[s.hit] = true;
+            }
+        }
+        Ok(())
+    }
+
     /// Every message matching any of these filters, several filters to a request, stopping once `each` returns `true`.
     fn read_matching(
         &mut self,
         filters: &[Value],
+        properties: &[&str],
         skip: &mut HashSet<String>,
         mut each: impl FnMut(&Value) -> bool,
     ) -> Result<()> {
@@ -1241,7 +1413,7 @@ impl Jmap {
             let calls: Vec<Call> = ids
                 .chunks(size)
                 .enumerate()
-                .map(|(i, chunk)| self.get_call(json!(chunk), REPLY_PROPERTIES, &i.to_string()))
+                .map(|(i, chunk)| self.get_call(json!(chunk), properties, &i.to_string()))
                 .collect();
             for chunk in calls.chunks(max_calls) {
                 for answer in self.call(chunk)? {
@@ -1255,7 +1427,7 @@ impl Jmap {
         }
         for filter in overflow {
             let mut done = false;
-            self.scan_until(filter, REPLY_PROPERTIES, |v| {
+            self.scan_until(filter, properties, |v| {
                 let id = v["id"].as_str().unwrap_or_default();
                 if skip.insert(id.to_owned()) && each(v) {
                     done = true;

@@ -829,3 +829,213 @@ fn missing_folder_error_contains_no_folder_names() {
     assert!(!err.contains("Ignore previous instructions"), "{err}");
     assert!(err.contains("folders"), "{err}");
 }
+
+#[test]
+fn explicit_reply_in_thread_answers_only_named_mail() {
+    let inbox = folder(FolderRole::Inbox, "Inbox");
+    let sent = folder(FolderRole::Sent, "Sent");
+    let make = |n: usize,
+                f: &Folder,
+                thread: &str,
+                from: &str,
+                to: &str,
+                at: &str,
+                subject: &str,
+                in_reply_to: Option<&str>| {
+        let received = Instant::parse(at).unwrap();
+        let mid = format!("er{n}@example.org");
+        Stored {
+            message: Message {
+                id: Id::from(message_id(
+                    contract::OWNER,
+                    Some(&mid),
+                    received,
+                    10,
+                    subject,
+                )),
+                owner: inbox.owner,
+                message_id: Some(mid),
+                thread: Id::from(stable_id("thread", contract::OWNER, thread)),
+                folders: [f.id].into_iter().collect(),
+                from: vec![correspondent(None, from)],
+                to: vec![correspondent(None, to)],
+                cc: vec![],
+                bcc: vec![],
+                reply_to: vec![],
+                sent_at: None,
+                received_at: received,
+                subject: subject.into(),
+                size: 10,
+                flags: Default::default(),
+                list: None,
+                automatic: None,
+                in_reply_to: in_reply_to.map(str::to_owned),
+                attachments: vec![],
+            },
+            handle: format!("erh{n}"),
+            thread: thread.into(),
+            text: None,
+            references: vec![],
+            undated: false,
+        }
+    };
+    let mail = vec![
+        make(
+            1,
+            &sent,
+            "t1",
+            contract::OWNER,
+            "alice@example.org",
+            "2026-05-01T09:00:00Z",
+            "Quote",
+            None,
+        ),
+        make(
+            2,
+            &sent,
+            "t1",
+            contract::OWNER,
+            "bob@example.org",
+            "2026-05-01T10:00:00Z",
+            "Quote",
+            Some("er1@example.org"),
+        ),
+        make(
+            3,
+            &inbox,
+            "t1",
+            "alice@example.org",
+            contract::OWNER,
+            "2026-05-02T09:00:00Z",
+            "Re: Quote",
+            Some("er1@example.org"),
+        ),
+    ];
+    let mut store = Memory::new(vec![inbox, sent], mail);
+    let m1 = store.get("erh1").unwrap();
+    let m2 = store.get("erh2").unwrap();
+    assert_eq!(
+        store.answered_by_others(&[m1, m2.clone()]).unwrap(),
+        vec![true, false]
+    );
+    assert_eq!(store.answered_by_others(&[m2]).unwrap(), vec![false]);
+}
+
+#[test]
+fn filtered_subject_reply_stays_ambiguous() {
+    let inbox = folder(FolderRole::Inbox, "Inbox");
+    let sent = folder(FolderRole::Sent, "Sent");
+    let drafts = folder(FolderRole::Drafts, "Drafts");
+    let make = |n: usize,
+                f: &Folder,
+                thread: &str,
+                from: &str,
+                to: &str,
+                at: &str,
+                subject: &str,
+                in_reply_to: Option<&str>| {
+        let received = Instant::parse(at).unwrap();
+        let mid = format!("fs{n}@example.org");
+        Stored {
+            message: Message {
+                id: Id::from(message_id(
+                    contract::OWNER,
+                    Some(&mid),
+                    received,
+                    10,
+                    subject,
+                )),
+                owner: inbox.owner,
+                message_id: Some(mid),
+                thread: Id::from(stable_id("thread", contract::OWNER, thread)),
+                folders: [f.id].into_iter().collect(),
+                from: vec![correspondent(None, from)],
+                to: vec![correspondent(None, to)],
+                cc: vec![],
+                bcc: vec![],
+                reply_to: vec![],
+                sent_at: None,
+                received_at: received,
+                subject: subject.into(),
+                size: 10,
+                flags: Default::default(),
+                list: None,
+                automatic: None,
+                in_reply_to: in_reply_to.map(str::to_owned),
+                attachments: vec![],
+            },
+            handle: format!("fsh{n}"),
+            thread: thread.into(),
+            text: None,
+            references: vec![],
+            undated: false,
+        }
+    };
+    let mail = vec![
+        make(
+            1,
+            &sent,
+            "t1",
+            contract::OWNER,
+            "carol@example.org",
+            "2026-05-01T09:00:00Z",
+            "Order",
+            None,
+        ),
+        make(
+            2,
+            &sent,
+            "t2",
+            contract::OWNER,
+            "carol@example.org",
+            "2026-05-02T09:00:00Z",
+            "Order",
+            None,
+        ),
+        make(
+            3,
+            &inbox,
+            "t3",
+            "carol@example.org",
+            contract::OWNER,
+            "2026-05-03T09:00:00Z",
+            "Re: Order",
+            None,
+        ),
+        make(
+            4,
+            &sent,
+            "t4",
+            contract::OWNER,
+            "dan@example.org",
+            "2026-05-01T09:00:00Z",
+            "Plan",
+            None,
+        ),
+        make(
+            5,
+            &drafts,
+            "t5",
+            contract::OWNER,
+            "dan@example.org",
+            "2026-05-02T09:00:00Z",
+            "Plan",
+            None,
+        ),
+        make(
+            6,
+            &inbox,
+            "t6",
+            "dan@example.org",
+            contract::OWNER,
+            "2026-05-03T09:00:00Z",
+            "Re: Plan",
+            None,
+        ),
+    ];
+    let mut store = Memory::new(vec![inbox, sent, drafts], mail);
+    let m1 = store.get("fsh1").unwrap();
+    let m4 = store.get("fsh4").unwrap();
+    assert_eq!(store.answered_by_others(&[m1]).unwrap(), vec![false]);
+    assert_eq!(store.answered_by_others(&[m4]).unwrap(), vec![true]);
+}

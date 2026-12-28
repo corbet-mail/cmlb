@@ -327,10 +327,16 @@ impl MailStore for Memory {
         if hits.is_empty() {
             return Ok(Vec::new());
         }
-        let excluded: Vec<_> = self
+        let sent: Vec<_> = self
             .folders
             .iter()
-            .filter(|f| matches!(role(f), Some(FolderRole::Sent | FolderRole::Drafts)))
+            .filter(|f| role(f) == Some(FolderRole::Sent))
+            .map(|f| f.id)
+            .collect();
+        let drafts: Vec<_> = self
+            .folders
+            .iter()
+            .filter(|f| role(f) == Some(FolderRole::Drafts))
             .map(|f| f.id)
             .collect();
         let left_out = discarded(self.folders.iter());
@@ -348,7 +354,9 @@ impl MailStore for Memory {
         for s in &self.mail {
             let r = &s.message;
             let auto = r.automatic.as_ref().and_then(|a| a.known());
-            if r.folders.iter().any(|f| excluded.contains(f))
+            if r.folders
+                .iter()
+                .any(|f| sent.contains(f) || drafts.contains(f))
                 || flag(r, Flag::Draft)
                 || is_forward(&r.subject)
                 || auto == Some(&Automatic::Replied)
@@ -380,6 +388,10 @@ impl MailStore for Memory {
                     }
                 }
             }
+            // A reply that names a message answers only the named message(s).
+            if has_refs {
+                continue;
+            }
             // Junk and trash count only when In-Reply-To or References names the message.
             if r.folders.iter().any(|f| left_out.contains(f)) || s.undated {
                 continue;
@@ -394,8 +406,7 @@ impl MailStore for Memory {
                     }
                 }
             }
-            if !has_refs
-                && !matched_thread
+            if !matched_thread
                 && (reply_subject(&r.subject).is_some() || is_meeting_reply(&r.subject))
             {
                 let matches: Vec<usize> = hits
@@ -416,7 +427,46 @@ impl MailStore for Memory {
                     .map(|(n, _)| n)
                     .collect();
                 if matches.len() == 1 {
-                    answered[matches[0]] = true;
+                    let hit = &hits[matches[0]];
+                    let hit_mid = hit
+                        .message
+                        .message_id
+                        .as_deref()
+                        .map(clean_message_id)
+                        .filter(|id| !id.is_empty());
+                    let hit_from: Vec<String> = hit.message.from.iter().map(address_of).collect();
+                    // Check the whole store so filtering `hits` cannot hide an ambiguous match.
+                    let other_fits = self.mail.iter().any(|other| {
+                        let om = &other.message;
+                        let other_mid = om
+                            .message_id
+                            .as_deref()
+                            .map(clean_message_id)
+                            .filter(|id| !id.is_empty());
+                        if other.handle == hit.handle
+                            || (hit_mid.is_some() && other_mid == hit_mid)
+                            || other.undated
+                            || r.received_at <= om.received_at
+                            || om.folders.iter().any(|f| drafts.contains(f))
+                            || flag(om, Flag::Draft)
+                            || om.automatic.is_some()
+                        {
+                            return false;
+                        }
+                        let own = om.folders.iter().any(|f| sent.contains(f))
+                            || om.from.iter().any(|c| hit_from.contains(&address_of(c)));
+                        own && !om.from.iter().any(|c| from.contains(&address_of(c)))
+                            && subject_answers(&om.subject, &r.subject)
+                            && om
+                                .to
+                                .iter()
+                                .chain(&om.cc)
+                                .chain(&om.bcc)
+                                .any(|c| from.contains(&address_of(c)))
+                    });
+                    if !other_fits {
+                        answered[matches[0]] = true;
+                    }
                 }
             }
         }
