@@ -44,33 +44,47 @@ impl Jmap {
         let trash = self.tree_of(&own)?.role(FolderRole::Trash)?.to_owned();
         let original = self.bytes(&own, &mail)?;
         let (copy, copied) = self.secure_copy(&there, &mail, &original, path)?;
-        let Some(before) = self.trash_original(&own, handle, &trash)? else {
+        let mut before = BTreeSet::new();
+        let moved = self.trash_original(&own, handle, &trash, &mut before);
+        if let Ok(false) = moved {
             return Ok(Handed {
                 handle: copy,
                 copied,
                 trashed: false,
             });
+        }
+        let moved = match moved {
+            // nothing was written
+            Err(e) if e.kind() != ErrorKind::Unclear => return Err(e),
+            moved => moved.map(|_| ()),
         };
         // thrown away meanwhile, by a person or by the same hand-over from the other side: then the
-        // original comes back, and one of the two stays
-        let stays = match self.held(&there, &copy) {
-            Ok(now) => self.tree_of(&there).map(|tree| lasts(&tree, &now.mail)),
+        // original comes back, and one of the two stays. Looked at also when it is unclear whether
+        // the original was moved: the connection may be back, and the copy gone
+        let stays = self.stays(&there, &copy);
+        if matches!(stays, Ok(false)) || (moved.is_ok() && stays.is_err()) {
+            self.take_back(&own, handle, &before, &trash)?;
+            stays?;
+            return Err(Error::new(
+                ErrorKind::Contended,
+                "the copy did not stay in the other mailbox; the original was taken back out of the trash",
+            ));
+        }
+        moved?;
+        Ok(Handed {
+            handle: copy,
+            copied,
+            trashed: true,
+        })
+    }
+
+    /// Whether the copy is still there and one that stays.
+    fn stays(&self, there: &AccountId, copy: &str) -> Result<bool> {
+        match self.held(there, copy) {
+            Ok(now) => Ok(lasts(&self.tree_of(there)?, &now.mail)),
             Err(e) if e.kind() == ErrorKind::NoMessage => Ok(false),
             Err(e) => Err(e),
-        };
-        if matches!(stays, Ok(true)) {
-            return Ok(Handed {
-                handle: copy,
-                copied,
-                trashed: true,
-            });
         }
-        self.take_back(&own, handle, &before, &trash)?;
-        stays?;
-        Err(Error::new(
-            ErrorKind::Contended,
-            "the copy did not stay in the other mailbox; the original was taken back out of the trash",
-        ))
     }
 
     /// A copy in `path` there that stays and is the original byte for byte: one that is there
@@ -114,12 +128,18 @@ impl Jmap {
                     return Ok((new, true));
                 }
                 Ok(None) => {}
-                // one look: is it there after all?
+                // one look: is it there after all? It may be one that somebody else made and put
+                // elsewhere meanwhile, so it is filed like any other copy found
                 Err(e) if e.kind() == ErrorKind::Unclear => {
-                    return match self.copy_in(there, mail, original) {
-                        Ok(Some(found)) => Ok((found, true)),
-                        _ => Err(e),
+                    let Ok(Some(found)) = self.copy_in(there, mail, original) else {
+                        return Err(e);
                     };
+                    match self.add(there, &found, path) {
+                        // it lay in `path` already: taken for the one just made
+                        Ok(filed) => return Ok((found, !filed.added)),
+                        Err(e) if e.kind() == ErrorKind::Discarded => {}
+                        Err(e) => return Err(e),
+                    }
                 }
                 Err(e) => return Err(e),
             }
@@ -211,32 +231,34 @@ impl Jmap {
         }
         let trash = self.tree_of(there)?.role(FolderRole::Trash)?.to_owned();
         // the answer is the same whether this works: do not try again
-        let _ = self.trash_original(there, new, &trash);
+        let _ = self.trash_original(there, new, &trash, &mut BTreeSet::new());
         Err(Error::new(ErrorKind::Altered, ALTERED))
     }
 
-    /// Puts a mail into the trash and takes it out of all else. The folders it lay in before;
-    /// `None` if it lay in nothing but the trash already.
+    /// Puts a mail into the trash and takes it out of all else; `false` if it lay in nothing but
+    /// the trash already. `before` is given the folders it lay in, also when this ends in an error
+    /// after a write.
     fn trash_original(
         &mut self,
         account: &AccountId,
         handle: &str,
         trash: &str,
-    ) -> Result<Option<BTreeSet<String>>> {
+        before: &mut BTreeSet<String>,
+    ) -> Result<bool> {
         for _ in 0..TRIES {
             let now = self.held(account, handle)?;
             let lies = folders_of(&now.mail);
             if lies.iter().all(|f| *f == trash) {
-                return Ok(None);
+                return Ok(false);
             }
             let mut patch: Map<String, Value> = lies
                 .iter()
                 .map(|f| (format!("mailboxIds/{f}"), Value::Null))
                 .collect();
             patch.insert(format!("mailboxIds/{trash}"), true.into());
-            let before = lies.into_iter().map(str::to_owned).collect();
+            *before = lies.into_iter().map(str::to_owned).collect();
             if self.patch(account, handle, &now.state, patch)? {
-                return Ok(Some(before));
+                return Ok(true);
             }
         }
         Err(contended())

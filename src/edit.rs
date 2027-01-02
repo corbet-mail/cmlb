@@ -14,14 +14,16 @@ use crate::{Error, ErrorKind, Folder, FolderRole, MailStore, Result};
 /// * No operation deletes a mail.
 /// * One that fails leaves the mail where it was; what it had already done (a folder made, a copy in
 ///   the other mailbox) is found and used by the next run. Except [`ErrorKind::Unclear`]: the answer
-///   to a change got lost, and looking once did not show it made, so it may or may not be.
+///   to a change got lost, and looking once did not show it made, so it may or may not be. After
+///   [`MailEdit::hand_to`], or a program that died in it, run the same `hand_to` again.
 /// * A change is made only if the mailbox is still as it was when the change was decided on, and
 ///   decided again if not ([`ErrorKind::Contended`] after a few times).
 ///
 /// Run **one program at a time** on a mailbox. Without that, the last rule still holds for every
 /// single change, and [`MailEdit::hand_to`] looks at the copy once more after it has put the original
-/// into the trash, so that the same mail handed over from both sides at once stays in one of them.
-/// Not promised: that a copy thrown away after that look is noticed, or that two programs make only
+/// into the trash, so that the same mail handed over from both sides at once stays in one of them,
+/// as long as no connection breaks and no program dies in the middle; after either, both may lie in
+/// a trash until the same `hand_to` is run again. Not promised: that a copy thrown away after that look is noticed, or that two programs make only
 /// one copy on a server that does not refuse a change to a mailbox that has moved on.
 ///
 /// A `handle` is a [`Hit::handle`](crate::Hit::handle), never a stable id: copies of one mail share
@@ -79,6 +81,11 @@ pub trait MailEdit: MailStore {
     ///
     /// A server that stores other bytes than it is given makes this [`ErrorKind::Altered`]: the
     /// changed copy is put into the trash there, and trying again would only make another one.
+    ///
+    /// After [`ErrorKind::Unclear`], or a program that died in here, **run the same `hand_to`
+    /// again** until the answer is clear. An original found in the trash is no proof that the move
+    /// is done: it may be there and the copy gone, and both are removed after a while. Run again,
+    /// it makes a new copy if none stays.
     fn hand_to(&mut self, handle: &str, other: &str, path: &[String]) -> Result<Handed>;
 }
 

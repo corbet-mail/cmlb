@@ -52,7 +52,9 @@ pub enum ErrorKind {
     /// where it lies.
     Discarded,
     /// The answer to a change got lost: it may or may not have been made. Look at the mail before
-    /// doing anything about it.
+    /// doing anything about it. After [`MailEdit::hand_to`], run the same `hand_to` again until the
+    /// answer is clear: an original found in the trash is no proof that the move is done, as the
+    /// copy may be gone too.
     Unclear,
     /// [`MailEdit::hand_to`]: this mail cannot be carried over unchanged. Do not try it again.
     Altered,

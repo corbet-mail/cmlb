@@ -63,7 +63,7 @@ A reply is a message of the owner, not a forward, a draft or an automatic answer
 Changes take a `Hit::handle`, not an id, which copies of a mail share.
 
 ```rust
-use cmlb::{ErrorKind, Jmap, MailEdit, MailStore};
+use cmlb::{ErrorKind, Jmap, MailEdit};
 
 let mut store = Jmap::connect_for_editing(&login, "one@example.org")?.with_entrance("mx.example.org");
 let came = match store.arrivals(Some(&state)) {
@@ -71,8 +71,13 @@ let came = match store.arrivals(Some(&state)) {
     other => other?,
 };
 for handle in &came.handles {
-    store.file(handle, &["Shops".into(), "Blue".into()])?;
-    store.in_inbox(handle, false)?;
+    let path = ["Shops".into(), "Blue".into()];
+    let done = store.file(handle, &path).and_then(|_| store.in_inbox(handle, false));
+    match done {
+        // it lies in the trash or junk, or is gone meanwhile: nothing to do, go on
+        Err(e) if matches!(e.kind(), ErrorKind::Discarded | ErrorKind::NoMessage) => {}
+        other => _ = other?,
+    }
 }                                                  // then keep came.state for the next time
 ```
 
@@ -82,9 +87,10 @@ for handle in &came.handles {
 - The trash and junk are emptied by the server, whole mails at a time. So nothing is filed there, a mail that lies there is not moved about (`Discarded`), and a copy that also lies there, or is marked `$deleted`, is no copy.
 - A change is made only if the mailbox is still as it was when the change was decided on (`ifInState`), and decided again if not; after a few times, `Contended`.
 - A change whose answer got lost is looked up once. If it does not show, the error is `Unclear`: it may or may not have been made.
+- After `Unclear` from `hand_to`, or a program that died in it, **run the same `hand_to` again** until the answer is clear. An original found in the trash is no proof that the move is done: it may be there and the copy gone, and the server removes both after a while. Run again, it makes a new copy if none stays.
 - `hand_to` reads the original against the server's own digest (or twice), and looks at the copy once more after the original has gone to the trash; if the copy is not safe, the original is taken back. A server that stores other bytes than it is given (Stalwart 1.4 makes CRLF of a bare LF) makes it `Altered`: the changed copy goes to the trash there; do not try again.
 
-Run **one program at a time** on a mailbox. Without that, the promises above still hold for each single change, and the same mail handed over from both sides at once stays in one of them. Not promised: that a copy thrown away after that last look is noticed, nor what happens when somebody moves or renames folders (into the trash, say) during a change.
+Run **one program at a time** on a mailbox. Without that, the promises above still hold for each single change, and the same mail handed over from both sides at once stays in one of them, as long as no connection breaks and no program dies in the middle (see `Unclear` above). Not promised: that a copy thrown away after that last look is noticed, nor what happens when somebody moves or renames folders (into the trash, say) during a change.
 
 In the stand-in a test can let a mail come in (`arrive`), add another mailbox (`add_mailbox`), name the account (`named`) and lose the history of changes (`forget_changes`).
 

@@ -937,3 +937,126 @@ fn jmap_takes_a_handle_for_one_also_when_it_looks_like_an_id() {
     front.off();
     drop(p);
 }
+
+#[test]
+fn jmap_takes_the_original_back_also_when_the_answer_to_its_move_is_lost() {
+    let Some(t) = tools("jmap_takes_the_original_back_also_when_the_answer_to_its_move_is_lost")
+    else {
+        return;
+    };
+    let (server, front) = fronted(&t, "");
+    let p = pair(&server);
+    let mut store = editing(&server);
+    let mut team = reading(&server, TEAM);
+    let path = strings(&["From", "One"]);
+    let inbox = p.mine[0].clone();
+
+    // the other side hands the same mail back just before the move, the answer to the move is
+    // lost, and so is the look at whether it was made; `gone`: nothing gets through after it
+    let cross = |hello: &str, copy: &str, gone: bool| {
+        let own = format!("\"accountId\":\"{}\"", p.own.as_str());
+        let (login, copy, hello) = (server.login("one"), copy.to_owned(), hello.to_owned());
+        let (mut moved, mut lose) = (false, false);
+        front.on(move |_, body| {
+            let text = String::from_utf8_lossy(body);
+            if moved {
+                // a read is tried more than once: ours are lost until the other mailbox is asked
+                if gone || (lose && text.contains(&own)) {
+                    return Then::Unsent;
+                }
+                lose = false;
+            }
+            if !moved && text.contains("\"Email/set\"") && text.contains(&own) {
+                assert!(text.contains(&hello));
+                let mut other = Jmap::connect_for_editing(&login, TEAM).unwrap();
+                // into the inbox, where the original lies: nothing of ours changes, so the move
+                // that follows is not refused
+                other.hand_to(&copy, OWNER, &strings(&["Inbox"])).unwrap();
+                (moved, lose) = (true, true);
+                return Then::Unanswered;
+            }
+            Then::Pass
+        });
+    };
+    let lasting = |store: &mut Jmap, handle: &str| {
+        let folders = store.get(handle).unwrap().message.folders;
+        let all = store.folders().unwrap();
+        all.iter()
+            .filter(|f| folders.contains(&f.folder.id))
+            .all(|f| f.folder.path != ["Deleted Items"])
+    };
+
+    // the connection is back for the look at the copy: the original is taken back
+    let hello = subject(&mut store, "Hello").handle;
+    let copy = store.hand_to(&hello, TEAM, &path).unwrap().handle;
+    lies(&p.client, &p.own, &hello, &[&inbox]);
+    let before = store.get(&hello).unwrap().message.folders;
+    cross(&hello, &copy, false);
+    let refused = store.hand_to(&hello, TEAM, &path).unwrap_err();
+    front.off();
+    assert_eq!(refused.kind(), ErrorKind::Contended);
+    assert_eq!(store.get(&hello).unwrap().message.folders, before);
+
+    // it stays away: both may lie in a trash, which is said, and the same call again repairs it
+    let quote = subject(&mut store, "Quote for the parts").handle;
+    let copy = store.hand_to(&quote, TEAM, &path).unwrap().handle;
+    lies(&p.client, &p.own, &quote, &[&inbox]);
+    cross(&quote, &copy, true);
+    let refused = store.hand_to(&quote, TEAM, &path).unwrap_err();
+    front.off();
+    assert_eq!(refused.kind(), ErrorKind::Unclear);
+    assert!(!lasting(&mut store, &quote) && !lasting(&mut team, &copy));
+    let again = store.hand_to(&quote, TEAM, &path).unwrap();
+    assert_eq!((again.copied, again.trashed), (true, false));
+    assert!(lasting(&mut team, &again.handle));
+}
+
+#[test]
+fn jmap_files_the_copy_it_finds_after_a_lost_import() {
+    let Some(t) = tools("jmap_files_the_copy_it_finds_after_a_lost_import") else {
+        return;
+    };
+    let (server, front) = fronted(&t, "");
+    let p = pair(&server);
+    let mut store = editing(&server);
+    let hello = subject(&mut store, "Hello").handle;
+    let path = strings(&["From", "One"]);
+
+    // somebody else puts a copy elsewhere meanwhile, and our own import never arrives
+    let team = format!("\"accountId\":\"{}\"", p.team.as_str());
+    let (login, client, own, mail, inbox) = (
+        server.login("one"),
+        server.client("one"),
+        p.own.clone(),
+        hello.clone(),
+        p.mine[0].clone(),
+    );
+    let mut done = false;
+    front.on(move |_, body| {
+        let text = String::from_utf8_lossy(body);
+        if done || !(text.contains("\"Email/import\"") && text.contains(&team)) {
+            return Then::Pass;
+        }
+        done = true;
+        let mut other = Jmap::connect_for_editing(&login, OWNER).unwrap();
+        other
+            .hand_to(&mail, TEAM, &strings(&["Elsewhere"]))
+            .unwrap();
+        lies(&client, &own, &mail, &[&inbox]);
+        Then::Unsent
+    });
+    let handed = store.hand_to(&hello, TEAM, &path).unwrap();
+    front.off();
+    assert_eq!((handed.copied, handed.trashed), (false, true));
+    let mut there = reading(&server, TEAM);
+    assert_eq!(of(&mut there, "Hello").len(), 1);
+    let lies_in = there.get(&handed.handle).unwrap().message.folders;
+    let filed: Vec<Vec<String>> = there
+        .folders()
+        .unwrap()
+        .into_iter()
+        .filter(|f| lies_in.contains(&f.folder.id))
+        .map(|f| f.folder.path)
+        .collect();
+    assert!(filed.contains(&path), "{filed:?}");
+}
