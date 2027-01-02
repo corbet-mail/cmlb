@@ -182,3 +182,27 @@ pub(crate) fn with_role(folders: &[Folder], role: FolderRole) -> Result<usize> {
         .position(|f| f.role.as_ref().and_then(|r| r.known()) == Some(&role))
         .ok_or_else(|| Error::new(ErrorKind::Other, "the mailbox has no inbox or no trash"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cml::convention::id::Id;
+    use cml::noun::Owner;
+
+    /// A server that compares names without case has no such pair; other stores may.
+    #[test]
+    fn of_folders_that_differ_only_in_case_the_one_spelt_as_asked_serves() {
+        let folder = |name: &str| Folder {
+            id: Id::from(crate::stable_id("folder", "a", name)),
+            owner: Owner::Mailbox(Id::from(crate::stable_id("mailbox", "a", ""))),
+            role: None,
+            path: vec![name.to_owned()],
+        };
+        let folders = [folder("ebay"), folder("Ebay")];
+        let found = |name: &str| place(&folders, &[name.to_owned()]).unwrap().found;
+        assert_eq!(found("ebay"), Some(0));
+        assert_eq!(found("Ebay"), Some(1));
+        // neither is spelt so: the first by name, whatever the order they are listed in
+        assert_eq!(found("EBAY"), Some(1));
+    }
+}

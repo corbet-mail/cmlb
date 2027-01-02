@@ -11,7 +11,7 @@
 //! * `CMLB_TEST_STALWART_CLI`: the Stalwart command line tool (sets the server up)
 
 use cmll::{AccountId, Call, Client, Login, Secret, Value, capability};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -48,7 +48,7 @@ pub fn tools(test: &str) -> Option<Tools> {
 }
 
 /// A port below the ephemeral range that nothing holds, never given twice in this test process.
-fn next_port() -> u16 {
+pub fn next_port() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);
     let base = 10_000 + (std::process::id() % 400) as u16 * 50;
     loop {
@@ -111,6 +111,10 @@ pub struct Server {
     child: Option<Running>,
     dir: PathBuf,
     pub port: u16,
+    /// The port clients are told to use: `port`, or that of what a test puts in front.
+    public: u16,
+    /// Where mail is delivered, as the bridge behind a real entrance does it.
+    lmtp: u16,
 }
 
 /// Starts the server and waits for its port. On a busy machine its database can be locked for too
@@ -137,10 +141,17 @@ fn listening(mut spawn: impl FnMut() -> Child, port: u16, log: &Path) -> Running
 }
 
 impl Server {
-    /// Starts a server with the accounts `one` and `two` on `example.test`; `jmap` is put into its
-    /// JMAP settings (the limits).
+    /// Starts a server with the accounts `one` and `two` on `example.test`, and the mailboxes
+    /// `team` and `full` that `one` shares (`full` has no room left); `jmap` is put into its JMAP
+    /// settings (the limits).
     pub fn start(tools: &Tools, jmap: &str) -> Server {
-        let (setup, port) = (next_port(), next_port());
+        Server::start_behind(tools, jmap, None)
+    }
+
+    /// The same, but telling clients to come in through the port `front`.
+    pub fn start_behind(tools: &Tools, jmap: &str, front: Option<u16>) -> Server {
+        let (setup, port, lmtp) = (next_port(), next_port(), next_port());
+        let public = front.unwrap_or(port);
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("stalwart-{}-{port}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("the server's folder");
@@ -176,7 +187,7 @@ impl Server {
         ];
         let first = listening(|| spawn(&recovery), setup, &log);
         let plan_file = dir.join("plan.ndjson");
-        std::fs::write(&plan_file, plan(port, jmap)).expect("the plan");
+        std::fs::write(&plan_file, plan(port, lmtp, jmap)).expect("the plan");
         let out = Command::new(&tools.cli)
             .args(["apply", "--file"])
             .arg(&plan_file)
@@ -194,17 +205,60 @@ impl Server {
             String::from_utf8_lossy(&out.stderr)
         );
 
-        let public = [("STALWART_PUBLIC_URL", format!("http://127.0.0.1:{port}"))];
-        let child = listening(|| spawn(&public), port, &log);
+        let told = [("STALWART_PUBLIC_URL", format!("http://127.0.0.1:{public}"))];
+        let child = listening(|| spawn(&told), port, &log);
         Server {
             child: Some(child),
             dir,
             port,
+            public,
+            lmtp,
         }
     }
 
+    /// Delivers a mail over LMTP to the address `to`.
+    pub fn deliver(&self, to: &str, raw: &[u8]) {
+        let mut greeted = None;
+        // the server accepts connections a moment before it greets them
+        until("the server greets on lmtp", || {
+            let Ok(stream) = TcpStream::connect(("127.0.0.1", self.lmtp)) else {
+                return false;
+            };
+            let mut answers = BufReader::new(stream.try_clone().expect("lmtp"));
+            let mut line = String::new();
+            let there = answers.read_line(&mut line).is_ok() && line.starts_with("220 ");
+            greeted = there.then_some((stream, answers));
+            there
+        });
+        let (mut stream, mut answers) = greeted.expect("greeted");
+        // the last line of an answer has a space after the code
+        let mut expect = |code: &str| loop {
+            let mut line = String::new();
+            answers.read_line(&mut line).expect("an lmtp answer");
+            assert!(line.starts_with(code), "lmtp expected {code}: {line:?}");
+            if line.as_bytes().get(3) != Some(&b'-') {
+                break;
+            }
+        };
+        let mut say = |text: &[u8]| {
+            stream.write_all(text).expect("lmtp");
+        };
+        say(b"LHLO bridge.example.test\r\n");
+        expect("250");
+        say(b"MAIL FROM:<bounce@sender.test>\r\n");
+        expect("250");
+        say(format!("RCPT TO:<{to}>\r\n").as_bytes());
+        expect("250");
+        say(b"DATA\r\n");
+        expect("354");
+        say(raw);
+        say(b"\r\n.\r\n");
+        expect("250");
+        say(b"QUIT\r\n");
+    }
+
     pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
+        format!("http://127.0.0.1:{}", self.public)
     }
 
     pub fn address(user: &str) -> String {
@@ -230,10 +284,15 @@ impl Drop for Server {
     }
 }
 
-fn plan(port: u16, jmap: &str) -> String {
-    let account = |name: &str| {
+fn plan(port: u16, lmtp: u16, jmap: &str) -> String {
+    let account = |name: &str, groups: &str| {
         format!(
-            "{{\"@type\":\"create\",\"object\":\"Account\",\"value\":{{\"{name}\":{{\"@type\":\"User\",\"name\":\"{name}\",\"domainId\":\"#dom\",\"credentials\":{{\"0\":{{\"@type\":\"Password\",\"secret\":\"{PASSWORD}\"}}}}}}}}}}\n"
+            "{{\"@type\":\"create\",\"object\":\"Account\",\"value\":{{\"{name}\":{{\"@type\":\"User\",\"name\":\"{name}\",\"domainId\":\"#dom\",\"memberGroupIds\":{{{groups}}},\"credentials\":{{\"0\":{{\"@type\":\"Password\",\"secret\":\"{PASSWORD}\"}}}}}}}}}}\n"
+        )
+    };
+    let group = |name: &str, quotas: &str| {
+        format!(
+            "{{\"@type\":\"create\",\"object\":\"Account\",\"value\":{{\"{name}\":{{\"@type\":\"Group\",\"name\":\"{name}\",\"domainId\":\"#dom\",\"quotas\":{{{quotas}}}}}}}}}\n"
         )
     };
     let mut p = format!(
@@ -242,8 +301,14 @@ fn plan(port: u16, jmap: &str) -> String {
     p += &format!(
         "{{\"@type\":\"create\",\"object\":\"NetworkListener\",\"value\":{{\"http1\":{{\"name\":\"http\",\"protocol\":\"http\",\"bind\":{{\"127.0.0.1:{port}\":true}},\"implicitTls\":false}}}}}}\n"
     );
-    p += &account("one");
-    p += &account("two");
+    p += &format!(
+        "{{\"@type\":\"create\",\"object\":\"NetworkListener\",\"value\":{{\"lmtp\":{{\"name\":\"lmtp\",\"protocol\":\"lmtp\",\"bind\":{{\"127.0.0.1:{lmtp}\":true}},\"implicitTls\":false}}}}}}\n"
+    );
+    p += "{\"@type\":\"update\",\"object\":\"MtaStageAuth\",\"value\":{\"require\":{\"else\":\"false\",\"match\":{}}}}\n";
+    p += &group("team", "");
+    p += &group("full", "\"maxDiskQuota\":10");
+    p += &account("one", "\"#team\":true,\"#full\":true");
+    p += &account("two", "");
     if !jmap.is_empty() {
         p += &format!("{{\"@type\":\"update\",\"object\":\"Jmap\",\"value\":{jmap}}}\n");
     }

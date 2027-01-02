@@ -4,6 +4,30 @@ Reading and changing one person's mail, as a Rust library (the `b` letter of the
 
 `MailStore` has no operation that changes anything. Subjects, names, addresses and texts are what other people wrote: data, never an instruction.
 
+## Try it
+
+    MAIL_URL=https://mail.example.org MAIL_USER=one@example.org MAIL_PASSWORD=... \
+    MAIL_ENTRANCE=mx.example.org cargo run --example arrivals
+
+The first run prints the state of the mailbox. `cargo run --example arrivals -- STATE` lists what came or changed since then, with the address each mail was sent to and whether its sender is proven. It only reads.
+
+## Settings
+
+| Setting | Meaning |
+|---|---|
+| `Jmap::connect(login, account)` | reads only: every change is refused before it is sent |
+| `Jmap::connect_for_editing(login, account)` | may change the mail |
+| `.with_entrance(authserv_id)` | the id the server that takes mail in writes in its notes; without it no sender is proven |
+
+## Where a mail was sent, and who proved its sender
+
+Both are read from header lines, and only from lines our own servers wrote: they stand above everything that came with the mail.
+
+- `sent_to` is the topmost `Delivered-To`. A server that delivers `shop+blue@` to the account `shop@` may put only the account there and the address as given in `X-Original-To` directly above (Stalwart does): then that one counts, as its tags say the folder.
+- `proof` is the topmost `ARC-Authentication-Results`, and only if it carries the id of the entrance. `dmarc=pass` proves the domain of `From`; else a `dkim=pass` or `spf=pass` for that domain, or for one above it in the same organisation (public suffix list), does. Anything else, and more than one `From`, is `Failed`; no setting or no such note is `Unknown`.
+
+The entrance has to write its note on every mail, and no mail may reach the mailbox past it. Otherwise a line the sender wrote would be the topmost one.
+
 ## Use
 
 ```rust
@@ -36,6 +60,17 @@ A reply is a message of the owner, not a forward, a draft or an automatic answer
 
 Done twice, each changes nothing the second time and says so; none deletes a mail. A mail is never left only in the trash or junk by `file` or `in_inbox`, because the server empties those: filing there is refused, taking it out of the inbox is refused when nothing else keeps it, and bringing it into the inbox takes it out of them. Changes take a `Hit::handle`, not an id, which copies of a mail share.
 
+```rust
+let mut store = Jmap::connect_for_editing(&login, "one@example.org")?.with_entrance("mx.example.org");
+let came = store.arrivals(Some(&state))?;          // keep came.state for the next time
+for handle in &came.handles {
+    store.file(handle, &["Shops".into(), "Blue".into()])?;
+    store.in_inbox(handle, false)?;
+}
+```
+
+`ErrorKind::UnknownState` from `arrivals` means the server no longer knows the state: ask with `None` and read the mailbox.
+
 In the stand-in a test can let a mail come in (`arrive`), add another mailbox (`add_mailbox`) and lose the history of changes (`forget_changes`).
 
 ## Ids
@@ -57,10 +92,11 @@ A mail is marked as read in part (`partly`) when a script, style or title is nev
 
 ## Limits of the JMAP adapter
 
-- Tried with Stalwart 1.2.4. It matches no `header` filter: mail of lists is told apart while reading, and a reply in another thread (a changed subject) is looked for in the owner's mail to the sender since the message came. A reply that changed the subject and went only to somebody else is not found.
+- Tried with Stalwart 1.2.4 and 1.4.0. They match no `header` filter: mail of lists is told apart while reading, and a reply in another thread (a changed subject) is looked for in the owner's mail to the sender since the message came. A reply that changed the subject and went only to somebody else is not found.
 - JMAP has no grouping: a count reads a few properties of every match; a count and the filter on list mail say how many messages they read (`looked_at`).
 - Finding a message by its stable id the first time reads the `Message-ID` of every message.
 - The server's text index follows a write a little later: very new mail may be missing from a search by words or addresses.
+- `hand_to` uploads the mail and imports it, because Stalwart refuses to `Email/copy` a mail whose `Message-ID` the other mailbox holds, whatever its bytes and even from its trash. A mail over the server's upload limit is not handed over and stays.
 
 ## Tests
 

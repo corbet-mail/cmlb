@@ -14,6 +14,8 @@ use cmll::{AccountId, Call, Client, Login, Value, capability};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+mod edit;
+
 const USING: &[&str] = &[capability::CORE, capability::MAIL];
 /// The most of one body part the server is asked for.
 const BODY_BYTES: usize = 200_000;
@@ -57,6 +59,7 @@ const PROPERTIES: &[&str] = &[
 fn failed(e: cmll::Error) -> Error {
     let kind = match e {
         cmll::Error::Unauthorized { status: 401 } => ErrorKind::SignIn,
+        cmll::Error::ReadOnly { .. } => ErrorKind::NotAllowed,
         _ => ErrorKind::Other,
     };
     Error::new(kind, e.to_string())
@@ -76,19 +79,15 @@ pub struct Jmap {
 }
 
 impl Jmap {
-    /// Signs in, read only, to the account of this name.
+    /// Signs in, read only, to the account of this name: every change is refused before it is sent.
     pub fn connect(login: &Login, account: &str) -> Result<Jmap> {
         let client = Client::connect(login).map_err(failed)?.read_only();
-        let id = client.account(account).map_err(failed)?;
-        Ok(Jmap {
-            client,
-            entrance: None,
-            account: id,
-            name: account.to_owned(),
-            folders: None,
-            pinned: false,
-            known: HashMap::new(),
-        })
+        Jmap::open(client, account)
+    }
+
+    /// The same, able to change the mail ([`MailEdit`]).
+    pub fn connect_for_editing(login: &Login, account: &str) -> Result<Jmap> {
+        Jmap::open(Client::connect(login).map_err(failed)?, account)
     }
 
     /// Names the server that takes our mail in, by the id it writes in its notes (the
@@ -100,6 +99,19 @@ impl Jmap {
     pub fn with_entrance(mut self, authserv_id: &str) -> Jmap {
         self.entrance = Some(authserv_id.to_owned());
         self
+    }
+
+    fn open(client: Client, account: &str) -> Result<Jmap> {
+        let id = client.account(account).map_err(failed)?;
+        Ok(Jmap {
+            client,
+            entrance: None,
+            account: id,
+            name: account.to_owned(),
+            folders: None,
+            pinned: false,
+            known: HashMap::new(),
+        })
     }
 
     fn page_size(&self) -> usize {
