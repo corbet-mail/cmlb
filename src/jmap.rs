@@ -68,8 +68,8 @@ fn failed(e: cmll::Error) -> Error {
 
 pub struct Jmap {
     client: Client,
-    /// The id the entrance writes its note with; see [`Jmap::with_entrance`].
-    entrance: Option<String>,
+    /// Whose note proves a sender; see [`Jmap::with_entrance`].
+    entrances: note::Entrances,
     account: AccountId,
     /// The account's name: part of every id.
     name: String,
@@ -98,15 +98,27 @@ impl Jmap {
     /// and no mail may reach the mailbox past it: otherwise a sender's own line would be the
     /// topmost one.
     pub fn with_entrance(mut self, authserv_id: &str) -> Jmap {
-        self.entrance = Some(authserv_id.to_owned());
+        self.entrances.own = Some(authserv_id.to_owned());
         self
+    }
+
+    /// Names the server that takes mail in for another domain, for mail brought over from a
+    /// mailbox there. A mail delivered to an address of exactly that domain (the topmost
+    /// `Delivered-To` above the first `Received`) is judged by the topmost note if it carries this
+    /// id, and by no other; any other mail by [`Jmap::with_entrance`]. Refused: a domain named
+    /// twice, no domain name, an empty id.
+    ///
+    /// The same holds as for our own: that server has to write its note on every mail it keeps.
+    pub fn with_entrance_for(mut self, domain: &str, authserv_id: &str) -> Result<Jmap> {
+        self.entrances.add(domain, authserv_id)?;
+        Ok(self)
     }
 
     fn open(client: Client, account: &str) -> Result<Jmap> {
         let id = client.account(account).map_err(failed)?;
         Ok(Jmap {
             client,
-            entrance: None,
+            entrances: note::Entrances::default(),
             account: id,
             name: account.to_owned(),
             folders: None,
@@ -495,7 +507,7 @@ impl Jmap {
             bcc: who("bcc"),
             reply_to: who("replyTo"),
             sent_to: note::sent_to(lines()),
-            proof: note::proof(lines(), self.entrance.as_deref(), one_from),
+            proof: note::proof(lines(), self.entrances.for_mail(lines()), one_from),
             sent_at: v["sentAt"].as_str().and_then(|s| Instant::parse(s).ok()),
             received_at: received,
             subject,

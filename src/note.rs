@@ -8,6 +8,7 @@
 //! The reading of `ARC-Authentication-Results` (RFC 8617, with the results of RFC 8601) is done
 //! here: no maintained crate reads that line.
 
+use crate::{Error, Result};
 use cml::noun::{EmailAddress, Proof};
 
 const DELIVERED: &str = "Delivered-To";
@@ -27,25 +28,96 @@ const RECEIVED: &str = "Received";
 pub(crate) fn sent_to<'a>(
     headers: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Option<EmailAddress> {
-    let (mut original, mut delivered) = (None, None);
-    let mut received = false;
+    let lines = delivery_lines(headers)?;
+    address(lines.original.or(lines.delivered)?)
+}
+
+/// The topmost of each delivery line above the first `Received` line.
+struct Delivery<'a> {
+    original: Option<&'a str>,
+    delivered: Option<&'a str>,
+}
+
+/// `None` for a mail without a `Received` line.
+fn delivery_lines<'a>(
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<Delivery<'a>> {
+    let mut lines = Delivery {
+        original: None,
+        delivered: None,
+    };
     for (name, value) in headers {
         if name.eq_ignore_ascii_case(RECEIVED) {
-            received = true;
-            break;
+            return Some(lines);
         }
         if name.eq_ignore_ascii_case(ORIGINAL) {
-            original.get_or_insert(value);
+            lines.original.get_or_insert(value);
         } else if name.eq_ignore_ascii_case(DELIVERED) {
-            delivered.get_or_insert(value);
+            lines.delivered.get_or_insert(value);
         }
     }
-    let value = original.or(delivered).filter(|_| received)?.trim();
+    None
+}
+
+/// The address a delivery line holds, if it holds one.
+fn address(value: &str) -> Option<EmailAddress> {
+    let value = value.trim();
     let value = value
         .strip_prefix('<')
         .and_then(|v| v.strip_suffix('>'))
         .unwrap_or(value);
     EmailAddress::parse(value).ok()
+}
+
+/// Whose note counts for a mail: that of our own entrance, or, for a mail brought over from a
+/// mailbox at another provider, that of the provider. The address it was delivered to says which.
+///
+/// Anybody can write a `Delivered-To` of that provider and a note under its id into a mail. Sent to
+/// us, such a mail is still judged by our own entrance: the server that keeps it writes its own
+/// `Delivered-To` above all that came with it, and only the topmost one above the first `Received`
+/// is looked at. Should that line be missing, the sender's stands below a `Received` of ours; and
+/// where no server of ours wrote a `Received` either, the sender's line picks the provider, but the
+/// topmost note is then our entrance's, which does not carry that id: nothing is proven.
+///
+/// What this cannot see: a mail of the provider's mailbox on which the provider wrote no note. The
+/// topmost note is then whatever the sender wrote.
+#[derive(Default)]
+pub(crate) struct Entrances {
+    /// The id our own entrance writes its note with.
+    pub own: Option<String>,
+    /// A provider's mail domain, in lower case, and the id of the server that takes mail for it.
+    others: Vec<(String, String)>,
+}
+
+impl Entrances {
+    /// Adds another provider's server. The errors name neither.
+    pub fn add(&mut self, domain: &str, authserv_id: &str) -> Result<()> {
+        let domain = name_of(domain)
+            .ok_or_else(|| Error::from("an entrance is set for what is no domain name"))?;
+        if authserv_id.trim().is_empty() {
+            return Err(Error::from("an entrance is set without its id"));
+        }
+        if self.others.iter().any(|(known, _)| *known == domain) {
+            return Err(Error::from("two entrances are set for one domain"));
+        }
+        self.others.push((domain, authserv_id.to_owned()));
+        Ok(())
+    }
+
+    /// The id the note of this mail has to carry. `X-Original-To` has no say: only the line that
+    /// every delivery writes does.
+    pub fn for_mail<'a>(
+        &self,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Option<&str> {
+        let to = delivery_lines(headers)
+            .and_then(|lines| address(lines.delivered?))
+            .and_then(|a| name_of(a.parts().1));
+        self.others
+            .iter()
+            .find(|(domain, _)| Some(domain) == to.as_ref())
+            .map_or(self.own.as_deref(), |(_, id)| Some(id))
+    }
 }
 
 /// Whether the sender is proven, by the note of the entrance named `authserv_id`.
@@ -385,6 +457,74 @@ mod tests {
             ]),
             Some("shop@example.org".into())
         );
+    }
+
+    #[test]
+    fn the_address_delivered_to_says_whose_note_counts() {
+        let mut entrances = Entrances {
+            own: Some("mx.example.org".into()),
+            ..Entrances::default()
+        };
+        entrances.add("Example.NET.", "mx.example.net").unwrap();
+        let whose = |headers: &[(&str, &str)]| {
+            entrances
+                .for_mail(headers.iter().copied())
+                .map(str::to_owned)
+        };
+        let (ours, theirs) = (Some("mx.example.org".into()), Some("mx.example.net".into()));
+        const THEIRS: (&str, &str) = ("Delivered-To", " me@example.net");
+        const OURS: (&str, &str) = ("Delivered-To", " shop@example.org");
+        for delivered in [
+            " me@example.net",
+            " <Me+tag@EXAMPLE.Net>",
+            "\r\n me@example.net",
+        ] {
+            let lines = [("delivered-to", delivered), ARRIVED];
+            assert_eq!(whose(&lines), theirs, "{delivered:?}");
+        }
+        for lines in [
+            // ours on top of what came with the mail, whatever that says
+            &[OURS, ARRIVED, THEIRS][..],
+            &[OURS, THEIRS, ARRIVED],
+            &[("Delivered-To", " one@example.org"), OURS, THEIRS, ARRIVED],
+            // ours missing: theirs stands below a `Received`, or there is none to stand above
+            &[ARRIVED, THEIRS],
+            &[THEIRS],
+            &[],
+            // not this line
+            &[("X-Original-To", " me@example.net"), ARRIVED],
+            &[("To", " me@example.net"), ARRIVED],
+            // exactly that domain, and an address
+            &[("Delivered-To", " me@sub.example.net"), ARRIVED],
+            &[("Delivered-To", " me@net"), ARRIVED],
+            &[("Delivered-To", " me@example.net.example.org"), ARRIVED],
+            &[("Delivered-To", " \"me@example.net\"@example.org"), ARRIVED],
+            &[("Delivered-To", " example.net"), ARRIVED],
+            // what is no address does not give way to a line further down
+            &[("Delivered-To", " nobody"), THEIRS, ARRIVED],
+        ] {
+            assert_eq!(whose(lines), ours, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn an_entrance_is_set_once_for_a_domain_and_with_an_id() {
+        let mut entrances = Entrances::default();
+        entrances.add("example.net", "mx.example.net").unwrap();
+        for (domain, id) in [
+            ("example.net", "mx.other.example.org"),
+            ("EXAMPLE.net.", "mx.example.net"),
+            ("example.org", ""),
+            ("example.org", "  "),
+            ("", "mx.example.net"),
+            ("a@example.org", "mx.example.net"),
+        ] {
+            assert!(entrances.add(domain, id).is_err(), "{domain:?} {id:?}");
+        }
+        assert_eq!(entrances.others.len(), 1);
+        // without our own entrance, only the named domain's mail is judged
+        let other = [("Delivered-To", " one@example.org"), ARRIVED];
+        assert_eq!(entrances.for_mail(other), None);
     }
 
     fn judged(note: &str, from: &str) -> Proof {

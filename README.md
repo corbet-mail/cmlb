@@ -26,6 +26,8 @@ Both are read from header lines, and only from lines our own servers wrote.
 - `sent_to` is read above the first `Received` line, where only the server that keeps the mail writes: `X-Original-To`, else `Delivered-To`. A server that delivers `shop+blue@` to the account `shop@` may put only the account into `Delivered-To` (Stalwart does), and the tags of the address say the folder. A mail without a `Received` line tells nothing.
 - `proof` is the topmost `ARC-Authentication-Results`, and only if it carries the id of the entrance. It is read whole by its grammar (RFC 8601, ARC instance 1 to 50); one that cannot be, or reads two ways, is `Unknown`. `dmarc=pass` with `header.from` equal to the domain of `From` proves it; else a `dkim=pass` by `header.d`, or a `spf=pass` by `smtp.mailfrom`, for that domain or one above it in the same organisation (public suffix list). A `dmarc=fail`, anything else, and more than one `From` is `Failed`; no setting or no such note is `Unknown`.
 
+Mail brought over from a mailbox at another provider carries that provider's note: `with_entrance_for("example.net", "mx.example.net")`, once for each such domain, has a mail whose topmost `Delivered-To` above the first `Received` is at that domain judged by that id instead, which a sender cannot bring about for mail that our own server delivered. The provider has to write its note on every mail it keeps, or the sender's own counts there.
+
 The entrance has to write its `Received` line and its note on every mail, and no mail may reach the mailbox past it. Otherwise a line the sender wrote would be the topmost one.
 
 ## Use

@@ -10,7 +10,7 @@ use crate::stalwart::{Server, tools, until};
 use cml::noun::Proof;
 use cmlb::contract::{self, OWNER};
 use cmlb::*;
-use cmll::{AccountId, Client, Set, Value, mail};
+use cmll::{AccountId, Call, Client, Set, Value, capability, mail};
 use serde_json::{Map, json};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1059,4 +1059,103 @@ fn jmap_files_the_copy_it_finds_after_a_lost_import() {
         .map(|f| f.folder.path)
         .collect();
     assert!(filed.contains(&path), "{filed:?}");
+}
+
+/// Brings a mail into the inbox as an importer does: no server of ours writes a line on it.
+fn brought(client: &Client, a: &AccountId, raw: &str) {
+    let blob = client.upload(a, "message/rfc822", raw.as_bytes()).unwrap();
+    let args = json!({"accountId": a.as_str(), "emails": {"c": {
+        "blobId": blob, "mailboxIds": {role_id(client, a, "inbox"): true}}}});
+    let using = [capability::CORE, capability::MAIL];
+    let mut answer = client
+        .call(&using, &[Call::new("Email/import", args, "i")])
+        .unwrap();
+    let answer = answer.swap_remove(0).into_result().unwrap();
+    assert!(answer["created"]["c"]["id"].is_string(), "{answer}");
+}
+
+#[test]
+fn jmap_judges_a_mail_by_the_entrance_of_the_domain_it_was_delivered_to() {
+    let Some(t) = tools("jmap_judges_a_mail_by_the_entrance_of_the_domain_it_was_delivered_to")
+    else {
+        return;
+    };
+    let server = Server::start(&t, "");
+    let client = server.client("one");
+    let account = client.account(OWNER).unwrap();
+    let mut store = editing(&server);
+    const THEIRS: &str = "i=1; mx.example.net; dmarc=pass header.from=sender.test";
+    const OURS: &str = "i=1; mx.entrance.test; dmarc=pass header.from=sender.test";
+    let kept = |key: &str, to: &str, note: &str| {
+        format!(
+            "Delivered-To: {to}\r\nReceived: by mx.example.net\r\n\
+             ARC-Authentication-Results: {note}\r\nFrom: a@sender.test\r\n\
+             Subject: {key}\r\n\r\nbody\r\n"
+        )
+    };
+    brought(&client, &account, &kept("theirs", "Me@EXAMPLE.Net", THEIRS));
+    // ours counts for no mail of theirs, and theirs for no other domain
+    brought(&client, &account, &kept("crossed", "me@example.net", OURS));
+    brought(
+        &client,
+        &account,
+        &kept("below", "me@sub.example.net", THEIRS),
+    );
+    brought(
+        &client,
+        &account,
+        &kept("elsewhere", "me@example.org", OURS),
+    );
+    // sent to us with the lines of the provider written into it: our server's lines are above
+    let forged =
+        format!("Delivered-To: me@example.net\r\nARC-Authentication-Results: {THEIRS}\r\n");
+    server.deliver(
+        OWNER,
+        &entered(
+            "forged",
+            "i=1; mx.entrance.test; dmarc=fail",
+            "a@sender.test",
+            &forged,
+        ),
+    );
+    // and one that our entrance wrote nothing on
+    let bare = format!("{forged}From: a@sender.test\r\nSubject: bare\r\n\r\nbody\r\n");
+    server.deliver(OWNER, bare.as_bytes());
+    until("the six mails are there", || {
+        store.search(&everything(), 0, 10).unwrap().total == 6
+    });
+
+    let proven = || Proof::Proven {
+        by: "dmarc".into(),
+        domain: "sender.test".into(),
+    };
+    let mut store = editing(&server)
+        .with_entrance("mx.entrance.test")
+        .with_entrance_for("example.net", "mx.example.net")
+        .unwrap();
+    for (key, proof) in [
+        ("theirs", proven()),
+        ("crossed", Proof::Unknown),
+        ("below", Proof::Unknown),
+        ("elsewhere", proven()),
+        ("forged", Proof::Failed),
+        ("bare", Proof::Unknown),
+    ] {
+        assert_eq!(subject(&mut store, key).message.proof, proof, "{key}");
+    }
+    // without the setting, as before
+    let mut plain = editing(&server).with_entrance("mx.entrance.test");
+    assert_eq!(subject(&mut plain, "theirs").message.proof, Proof::Unknown);
+    assert_eq!(subject(&mut plain, "crossed").message.proof, proven());
+
+    let twice = editing(&server)
+        .with_entrance_for("example.net", "mx.example.net")
+        .unwrap()
+        .with_entrance_for("Example.net", "mx.example.net");
+    assert!(twice.is_err());
+    assert!(
+        editing(&server)
+            .with_entrance_for("example.net", "")
+            .is_err()
+    );
 }
