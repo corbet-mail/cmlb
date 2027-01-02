@@ -15,6 +15,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
@@ -47,15 +48,28 @@ pub fn tools(test: &str) -> Option<Tools> {
     }
 }
 
-/// A port below the ephemeral range that nothing holds, never given twice in this test process.
+/// A port below the ephemeral range that nothing holds, never given twice.
+///
+/// A server takes its port a while after it is picked here, so two test processes must not pick
+/// from the same numbers: each takes a block of its own, and shows that by listening on the first
+/// port of it for as long as it runs. Without this, a test talks to the server of another run.
 pub fn next_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    let base = 10_000 + (std::process::id() % 400) as u16 * 50;
+    const BLOCK: u16 = 250;
+    const BLOCKS: u16 = 88;
+    static OWN: OnceLock<(u16, TcpListener)> = OnceLock::new();
+    static NEXT: AtomicU16 = AtomicU16::new(1);
+    let (base, _) = OWN.get_or_init(|| {
+        let first = (std::process::id() % u32::from(BLOCKS)) as u16;
+        (0..BLOCKS)
+            .map(|n| 10_000 + (first + n) % BLOCKS * BLOCK)
+            .find_map(|base| Some((base, TcpListener::bind(("127.0.0.1", base)).ok()?)))
+            .expect("no free block of ports")
+    });
     loop {
-        let port = base + NEXT.fetch_add(1, Ordering::SeqCst);
-        assert!(port < 32_000, "no free port");
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        assert!(n < BLOCK, "no free port");
+        if TcpListener::bind(("127.0.0.1", base + n)).is_ok() {
+            return base + n;
         }
     }
 }
