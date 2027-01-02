@@ -241,6 +241,24 @@ impl Jmap {
     }
 }
 
+impl Jmap {
+    /// Sets or takes away one keyword; writes only if it was not so already.
+    fn mark(&mut self, handle: &str, keyword: &str, wanted: bool) -> Result<Outcome> {
+        let mail = self.held(&self.account, handle)?;
+        if (mail["keywords"][keyword] == true) == wanted {
+            return Ok(Outcome::Unchanged);
+        }
+        let value = if wanted {
+            Value::Bool(true)
+        } else {
+            Value::Null
+        };
+        let patch = Map::from_iter([(format!("keywords/{keyword}"), value)]);
+        self.patch(&self.account, handle, patch)?;
+        Ok(Outcome::Changed)
+    }
+}
+
 impl MailEdit for Jmap {
     fn arrivals(&mut self, since: Option<&str>) -> Result<Arrivals> {
         let account = self.account.clone();
@@ -354,14 +372,11 @@ impl MailEdit for Jmap {
     }
 
     fn seen(&mut self, handle: &str, seen: bool) -> Result<Outcome> {
-        let mail = self.held(&self.account, handle)?;
-        if (mail["keywords"]["$seen"] == true) == seen {
-            return Ok(Outcome::Unchanged);
-        }
-        let value = if seen { Value::Bool(true) } else { Value::Null };
-        let patch = Map::from_iter([("keywords/$seen".to_owned(), value)]);
-        self.patch(&self.account, handle, patch)?;
-        Ok(Outcome::Changed)
+        self.mark(handle, "$seen", seen)
+    }
+
+    fn notify(&mut self, handle: &str, wanted: bool) -> Result<Outcome> {
+        self.mark(handle, "$notify", wanted)
     }
 
     fn hand_to(&mut self, handle: &str, other: &str, path: &[String]) -> Result<Handed> {

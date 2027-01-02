@@ -34,6 +34,19 @@ fn lies_in(store: &mut dyn MailStore, handle: &str) -> Vec<String> {
     paths
 }
 
+/// The handles of the mails marked to be notified of; with `unread`, only those not read.
+fn marked(store: &mut dyn MailStore, unread: bool) -> Vec<String> {
+    let query = Query {
+        notify: true,
+        unread,
+        everywhere: true,
+        ..Query::default()
+    };
+    let found = store.search(&query, 0, 10).expect("the marked");
+    assert_eq!(found.total, found.items.len());
+    found.items.into_iter().map(|h| h.handle).collect()
+}
+
 fn paths(store: &mut dyn MailStore) -> Vec<String> {
     let mut all: Vec<String> = store
         .folders()
@@ -164,6 +177,28 @@ pub fn check<S: MailEdit>(store: &mut S, other: &str, mut there: impl FnMut(&mut
     assert_eq!(store.seen(&hello, true).expect("read"), Outcome::Changed);
     assert!(seen(store, &hello));
 
+    // the mark to notify of, and what is asked for with it: marked and not read
+    assert!(marked(store, false).is_empty());
+    assert_eq!(
+        store.notify(&hello, false).expect("none"),
+        Outcome::Unchanged
+    );
+    assert_eq!(store.notify(&hello, true).expect("mark"), Outcome::Changed);
+    assert_eq!(
+        store.notify(&hello, true).expect("mark"),
+        Outcome::Unchanged
+    );
+    assert_eq!(marked(store, false), std::slice::from_ref(&hello));
+    let flags = store.get(&hello).expect("the mail").message.flags;
+    assert!(flags.contains(&crate::memory::notify_mark()));
+    assert!(marked(store, true).is_empty(), "it is read");
+    assert_eq!(store.seen(&hello, false).expect("unread"), Outcome::Changed);
+    assert_eq!(marked(store, true), std::slice::from_ref(&hello));
+    assert_eq!(store.notify(&hello, false).expect("done"), Outcome::Changed);
+    assert!(marked(store, false).is_empty());
+    assert!(!seen(store, &hello), "the read mark is not touched");
+    assert_eq!(store.seen(&hello, true).expect("read"), Outcome::Changed);
+
     // what must not be a folder, and the folders the server empties
     let folders = paths(store);
     let places = lies_in(store, &hello);
@@ -239,6 +274,7 @@ pub fn check<S: MailEdit>(store: &mut S, other: &str, mut there: impl FnMut(&mut
     assert_eq!(kind(store.file(lost, &some)), ErrorKind::NoMessage);
     assert_eq!(kind(store.in_inbox(lost, true)), ErrorKind::NoMessage);
     assert_eq!(kind(store.seen(lost, true)), ErrorKind::NoMessage);
+    assert_eq!(kind(store.notify(lost, true)), ErrorKind::NoMessage);
     assert_eq!(
         kind(store.hand_to(lost, other, &some)),
         ErrorKind::NoMessage

@@ -49,6 +49,10 @@ pub trait MailEdit: MailStore {
     /// Marks the mail read or unread.
     fn seen(&mut self, handle: &str, seen: bool) -> Result<Outcome>;
 
+    /// Sets or takes away the mark `$notify` (RFC 9979: a client should show a notification for
+    /// this mail). [`Query::notify`] finds the marked ones.
+    fn notify(&mut self, handle: &str, wanted: bool) -> Result<Outcome>;
+
     /// Moves the mail to another mailbox of the same sign-in, named as its account: copies it into the
     /// folder `path` there, and only when the copy there has the same SHA-256 puts the original into
     /// the trash of this one. Anything else leaves the original as it is.

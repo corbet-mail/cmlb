@@ -94,9 +94,10 @@ fn jmap_keeps_the_editing_contract() {
     assert_eq!(mine, theirs);
     assert_eq!(copy.message.received_at, quote.message.received_at);
 
-    // and the marks go with it
+    // and the marks go with it, the one to notify of too
     let reply = subject(&mut store, "Re: Quote for the parts").handle;
     store.seen(&reply, true).unwrap();
+    store.notify(&reply, true).unwrap();
     let marks = store.get(&reply).unwrap().message.flags;
     assert!(!marks.is_empty());
     let handed = store.hand_to(&reply, TEAM, &strings(&["From", "One"]));
@@ -119,6 +120,7 @@ fn jmap_keeps_the_editing_contract() {
     );
     assert_eq!(store.in_inbox(&hello, true).unwrap(), Outcome::Unchanged);
     assert_eq!(store.seen(&hello, true).unwrap(), Outcome::Unchanged);
+    assert_eq!(store.notify(&hello, false).unwrap(), Outcome::Unchanged);
     let again = store.hand_to(&quote.handle, TEAM, &strings(&["From", "One"]));
     assert!(!again.unwrap().copied);
     assert_eq!(
@@ -140,6 +142,7 @@ fn jmap_keeps_the_editing_contract() {
     for refused in [
         read_only.file(&hello, &strings(&["a"])).unwrap_err(),
         read_only.seen(&hello, false).unwrap_err(),
+        read_only.notify(&hello, true).unwrap_err(),
         read_only.in_inbox(&hello, false).unwrap_err(),
     ] {
         assert_eq!(refused.kind(), ErrorKind::NotAllowed);
@@ -428,4 +431,83 @@ fn jmap_says_where_a_delivered_mail_was_sent_and_who_proved_its_sender() {
     let there = team.get(&handed.handle).unwrap();
     assert_eq!(sent(&there).map(|s| s.1), Some("shop/eu".into()));
     assert_eq!(team.original(&handed.handle).unwrap(), original);
+}
+
+/// A mail of one part, or with a plain and an HTML version.
+fn written(key: &str, plain: Option<&str>, html: Option<&str>) -> Vec<u8> {
+    let part = |kind: &str, body: &str| {
+        format!("Content-Type: text/{kind}; charset=utf-8\r\n\r\n{body}\r\n")
+    };
+    let body = match (plain, html) {
+        (Some(plain), Some(html)) => format!(
+            "Content-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\n{}--b\r\n{}--b--\r\n",
+            part("plain", plain),
+            part("html", html)
+        ),
+        (Some(plain), None) => part("plain", plain),
+        (None, html) => part("html", html.unwrap_or_default()),
+    };
+    format!(
+        "From: a@sender.test\r\nTo: one@example.test\r\nSubject: {key}\r\n\
+         Message-ID: <{key}@sender.test>\r\nMIME-Version: 1.0\r\n{body}"
+    )
+    .into_bytes()
+}
+
+#[test]
+fn jmap_says_whether_a_mail_holds_a_link() {
+    let Some(t) = tools("jmap_says_whether_a_mail_holds_a_link") else {
+        return;
+    };
+    let server = Server::start(&t, "");
+    let button = "<div style=\"font-size:0\"><a href=\"https://sender.test/in?k=1\"><img src=\"cid:b\"></a></div>";
+    let cases = [
+        ("button", None, Some(button), true),
+        (
+            "beside plain",
+            Some("Press the button."),
+            Some(button),
+            true,
+        ),
+        (
+            "written out",
+            Some("Go to https://sender.test/in"),
+            None,
+            true,
+        ),
+        (
+            "not shown",
+            None,
+            Some("<p style=\"display:none\"><a href=\"https://sender.test\">x</a></p>hi"),
+            false,
+        ),
+        (
+            "to a mailbox",
+            Some("Write."),
+            Some("<a href=\"mailto:a@sender.test\">write</a>"),
+            false,
+        ),
+        ("none", Some("Your code is 1234."), None, false),
+    ];
+    for (key, plain, html, _) in cases {
+        server.deliver(OWNER, &written(key, plain, html));
+    }
+    let mut store = reading(&server, OWNER);
+    until("the mails are there", || {
+        store.search(&everything(), 0, 10).unwrap().total == cases.len()
+    });
+    let handles: Vec<String> = cases
+        .iter()
+        .map(|(key, ..)| subject(&mut store, key).handle)
+        .collect();
+    let texts = store.texts(&handles).unwrap();
+    for ((key, _, _, link), (text, handle)) in cases.iter().zip(texts.iter().zip(&handles)) {
+        let text = text.as_ref().expect("a text");
+        assert_eq!(text.link, *link, "{key}");
+        let full = store.full_text(handle).unwrap().expect("a text");
+        assert_eq!(full.link, *link, "{key}");
+        assert!(!text.text.contains("k=1"), "{key}: no address is given");
+    }
+    // the text is still the plain version
+    assert_eq!(texts[1].as_ref().unwrap().text.trim(), "Press the button.");
 }

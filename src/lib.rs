@@ -112,6 +112,9 @@ pub struct Query {
     /// Received before.
     pub before: Option<Instant>,
     pub unread: bool,
+    /// Only mail marked `$notify` (RFC 9979: a client should show a notification for it). With
+    /// `unread`: what there is to notify of now.
+    pub notify: bool,
     /// Not marked answered.
     pub unanswered: bool,
     pub attachment: bool,
@@ -164,6 +167,9 @@ pub struct Text {
     pub cut: bool,
     /// The charset or transfer encoding could not be read in full.
     pub garbled: bool,
+    /// The mail holds a web link (`http` or `https`): one a person can click, or an address
+    /// written out. The address itself is not given.
+    pub link: bool,
 }
 
 /// Which of the messages asked about the owner has replied to.

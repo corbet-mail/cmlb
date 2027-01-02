@@ -4,10 +4,11 @@
 //! Changing the stand-in, and what a test sets up in it: a mail that comes in, the bytes of a mail,
 //! the other mailboxes, a history that is lost.
 
-use super::Memory;
+use super::{Memory, notify_mark};
 use crate::edit::{place, with_role};
 use crate::*;
 use cml::convention::id::Id;
+use cml::convention::page::Open;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
@@ -96,6 +97,23 @@ impl Memory {
     }
 }
 
+impl Memory {
+    /// Sets or takes away one mark; a change only if it was not so already.
+    fn mark(&mut self, handle: &str, mark: Open<Flag>, wanted: bool) -> Result<Outcome> {
+        let n = self.at(handle)?;
+        let mail = &mut self.mail[n];
+        let changed = match wanted {
+            true => mail.message.flags.insert(mark),
+            false => mail.message.flags.remove(&mark),
+        };
+        if !changed {
+            return Ok(Outcome::Unchanged);
+        }
+        self.log.push(mail.handle.clone());
+        Ok(Outcome::Changed)
+    }
+}
+
 impl MailEdit for Memory {
     fn arrivals(&mut self, since: Option<&str>) -> Result<Arrivals> {
         let state = format!("{}.{}", self.era, self.log.len());
@@ -170,18 +188,11 @@ impl MailEdit for Memory {
     }
 
     fn seen(&mut self, handle: &str, seen: bool) -> Result<Outcome> {
-        let n = self.at(handle)?;
-        let mail = &mut self.mail[n];
-        let flag = Flag::Seen.into();
-        let changed = match seen {
-            true => mail.message.flags.insert(flag),
-            false => mail.message.flags.remove(&flag),
-        };
-        if !changed {
-            return Ok(Outcome::Unchanged);
-        }
-        self.log.push(mail.handle.clone());
-        Ok(Outcome::Changed)
+        self.mark(handle, Flag::Seen.into(), seen)
+    }
+
+    fn notify(&mut self, handle: &str, wanted: bool) -> Result<Outcome> {
+        self.mark(handle, notify_mark(), wanted)
     }
 
     fn hand_to(&mut self, handle: &str, other: &str, path: &[String]) -> Result<Handed> {

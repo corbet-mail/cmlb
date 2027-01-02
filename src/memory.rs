@@ -4,8 +4,10 @@
 //! The store held in memory: the stand-in for tests, and what a source without a server (an index of old
 //! mail) is loaded into.
 
+use crate::text::names_address;
 use crate::*;
 use cml::convention::id::Id;
+use cml::convention::page::Open;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 mod edit;
@@ -64,6 +66,13 @@ fn words_of(who: &[Correspondent]) -> HashSet<String> {
 
 fn flag(m: &Message, f: Flag) -> bool {
     m.flags.iter().any(|x| x.known() == Some(&f))
+}
+
+/// `$notify` as a mark of a message. `cml` has no name of its own for it yet, so it comes out as
+/// one it does not know, `notify`; once it does, as that.
+pub(crate) fn notify_mark() -> Open<Flag> {
+    serde_json::from_value(serde_json::json!("notify"))
+        .unwrap_or_else(|_| Open::Unknown("notify".into()))
 }
 
 fn listed(m: &Message) -> bool {
@@ -187,6 +196,7 @@ impl Memory {
                 .is_none_or(|o| o.iter().any(|f| m.folders.contains(f)))
                 && !m.folders.iter().all(|f| left_out.contains(f))
                 && !(q.unread && flag(m, Flag::Seen))
+                && (!q.notify || m.flags.contains(&notify_mark()))
                 && !(q.unanswered && flag(m, Flag::Answered))
                 && !(q.attachment && m.attachments.is_empty())
                 && q.lists.is_none_or(|only| only == listed(m))
@@ -497,6 +507,7 @@ impl MailStore for Memory {
 
     fn full_text(&mut self, key: &str) -> Result<Option<Text>> {
         Ok(self.find(key)?.text.clone().map(|text| Text {
+            link: names_address(&text),
             text,
             ..Text::default()
         }))

@@ -56,6 +56,7 @@ A reply is a message of the owner, not a forward, a draft or an automatic answer
 | `file(handle, path)` | puts the mail into that folder too, making missing levels; `Ebay` serves `ebay` |
 | `in_inbox(handle, bool)` | into or out of the inbox |
 | `seen(handle, bool)` | read or unread |
+| `notify(handle, bool)` | sets or takes away `$notify` (RFC 9979: a client should show a notification); `Query { notify: true, unread: true, .. }` asks for what there is to notify of, and `Message.flags` holds the mark as `notify` |
 | `hand_to(handle, other mailbox, path)` | copies into another mailbox of the same sign-in, compares the SHA-256 there, and only then puts the original into the trash |
 
 Done twice, each changes nothing the second time and says so; none deletes a mail. A mail is never left only in the trash or junk by `file` or `in_inbox`, because the server empties those: filing there is refused, taking it out of the inbox is refused when nothing else keeps it, and bringing it into the inbox takes it out of them. Changes take a `Hit::handle`, not an id, which copies of a mail share.
@@ -89,6 +90,8 @@ An HTML part is parsed as a browser parses it, so every element ends where it en
 Style attributes are read as CSS reads them: the last valid declaration of a property wins, `!important` wins over none. Rules in `<style>` elements and style sheets are not evaluated, nor are colours, positions or widths: unsure means visible. The content of `<script>`, `<style>` and `<title>` is not text.
 
 A mail is marked as read in part (`partly`) when a script, style or title is never closed, and at these bounds: only the first 32 MiB of HTML are read; a tag longer than 64 KiB is cut out (as are further tags of thousands of attributes, after some); a picture written into the mail itself holds no text and does not count; and reading stops at about 4 million elements and texts, or where broken markup nests or piles up elements so far that going on would take seconds.
+
+`Text.link` says that a mail holds a web link, without giving it: a shown `<a>` or `<area>` that leads to `http` or `https`, in the text or in the HTML version beside it, or such an address written out.
 
 ## Limits of the JMAP adapter
 

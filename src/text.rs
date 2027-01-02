@@ -46,6 +46,9 @@ pub(crate) struct Readable {
     pub hidden: String,
     /// Not all of it was read: a script, style or title is never closed, or a bound above was reached.
     pub partly: bool,
+    /// A link to `http` or `https` that a person can click: shown, whatever it holds (a picture
+    /// as a button in a box with no font size is one).
+    pub link: bool,
 }
 
 /// What an element's own name and attributes say about being seen.
@@ -53,6 +56,8 @@ pub(crate) struct Readable {
 struct Own {
     /// Not text at all: script, style, title.
     skip: bool,
+    /// An `<a>` or `<area>` that leads to `http` or `https`.
+    link: bool,
     /// Never shown: `<template>` and the fallbacks of frames.
     never: bool,
     hidden: bool,
@@ -120,6 +125,8 @@ impl Own {
                     self.style = styled(&attribute.value);
                 }
                 "size" => sized = font,
+                // only `a` and `area` are asked for this
+                "href" if web(&attribute.value) => self.link = true,
                 _ => {}
             }
         }
@@ -562,6 +569,7 @@ impl TreeSink for Tree {
             ..Own::default()
         };
         own.attributes(&attrs, tag == "font");
+        own.link &= matches!(tag, "a" | "area");
         let at = self.add(Content::Element(kind, own));
         let mut contents = NONE;
         if flags.template {
@@ -711,6 +719,7 @@ fn plain(name: &str, attributes: &mut Vec<Attribute>) {
     let has = |names: &[&str]| attributes.iter().any(|a| names.contains(&&*a.name.local));
     let (colour, size) = (font && has(&["color", "face"]), font && has(&["size"]));
     let mut style = String::new();
+    let link = name == "a" && own.link;
     if own.gone() {
         style.push_str("display:none;");
     }
@@ -739,6 +748,10 @@ fn plain(name: &str, attributes: &mut Vec<Attribute>) {
     }
     if !style.is_empty() {
         add("style", &style);
+    }
+    // that it leads to the web is all that is asked later, so all links stay alike
+    if link {
+        add("href", "http:");
     }
 }
 
@@ -1065,6 +1078,7 @@ pub(crate) fn read_html(html: &str) -> Readable {
     let (tree, partly) = parse(html);
     let nodes = tree.nodes.into_inner();
     let mut out = Out::default();
+    let mut link = false;
     // how the content of each element around `at` is shown
     let mut around = vec![Shown::default()];
     let mut at = nodes[0].first;
@@ -1075,6 +1089,7 @@ pub(crate) fn read_html(html: &str) -> Readable {
             Content::Text(text) => out.text(text, shown),
             Content::Element(kind, own) => {
                 let shown = own.within(shown);
+                link |= own.link && !(shown.skip || shown.gone || shown.invisible);
                 out.edge(*kind, true, shown);
                 around.push(shown);
             }
@@ -1109,7 +1124,35 @@ pub(crate) fn read_html(html: &str) -> Readable {
         text: out.seen.lines.join("\n"),
         hidden: out.unseen.lines.join("\n"),
         partly,
+        link,
     }
+}
+
+/// Whether an `href` leads to `http` or `https`, read as a browser reads an address: space around
+/// it and line breaks within it do not count.
+fn web(href: &str) -> bool {
+    let address: String = href
+        .trim_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .take(6)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    address.starts_with("http:") || address.starts_with("https:")
+}
+
+/// Whether a text has an `http` or `https` address written out.
+pub(crate) fn names_address(text: &str) -> bool {
+    text.match_indices("://").any(|(at, mark)| {
+        let before = &text.as_bytes()[..at];
+        let scheme = |name: &str| {
+            before.len() >= name.len()
+                && before[before.len() - name.len()..].eq_ignore_ascii_case(name.as_bytes())
+        };
+        let after = text[at + mark.len()..].chars().next();
+        (scheme("http") || scheme("https"))
+            && after.is_some_and(|c| c.is_alphanumeric() || c == '[')
+    })
 }
 
 /// The text of an HTML part that a person sees.
@@ -1120,6 +1163,60 @@ pub fn html_to_text(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::html_to_text as text;
+
+    #[test]
+    fn a_link_a_person_can_click_is_told() {
+        let link = |html: &str| super::read_html(html).link;
+        for html in [
+            "<a href=\"https://example.test/in\">Sign in</a>",
+            "<p><A HREF=' HTTP://example.test '>x</A></p>",
+            "<a href=\"htt\nps://example.test\">x</a>",
+            // a picture as a button, in a cell with no font size
+            "<td style=\"font-size:0px\"><a href=\"https://example.test\"><img src=x></a></td>",
+            "<map><area href=\"https://example.test\"></map>",
+            // the formatting elements are rewritten while parsing, and opened again
+            "<b><a class=c href=\"https://example.test\"><p>one</p></a></b>",
+        ] {
+            assert!(link(html), "{html}");
+        }
+        for html in [
+            "<a href=\"mailto:a@example.test\">x</a>",
+            "<a href=\"#top\">x</a>",
+            "<a href=\"/in\">x</a>",
+            "<a>x</a>",
+            "<link href=\"https://example.test/s.css\">x",
+            "<base href=\"https://example.test/\">x",
+            "<img src=\"https://example.test/p.png\">",
+            "<div style=\"display:none\"><a href=\"https://example.test\">x</a></div>",
+            "<a hidden href=\"https://example.test\">x</a>",
+            "<a style=\"visibility:hidden\" href=\"https://example.test\">x</a>",
+            "<template><a href=\"https://example.test\">x</a></template>",
+            "<!-- <a href=\"https://example.test\">x</a> -->",
+        ] {
+            assert!(!link(html), "{html}");
+        }
+    }
+
+    #[test]
+    fn an_address_written_out_is_one() {
+        for text in [
+            "https://example.test",
+            "see HTTP://[::1]/x.",
+            "(http://example.test)",
+        ] {
+            assert!(super::names_address(text), "{text}");
+        }
+        for text in [
+            "",
+            "http:// is how they start",
+            "ftp://example.test",
+            "://example.test",
+            "example.test/https",
+            "Ünï://x",
+        ] {
+            assert!(!super::names_address(text), "{text}");
+        }
+    }
 
     #[test]
     fn tags_go_and_lines_stay() {

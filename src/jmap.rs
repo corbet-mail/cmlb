@@ -5,9 +5,9 @@
 //! sorts and counts; a search is one request. JMAP has no grouping: counting by sender or domain reads the
 //! `From` of every matching message, several thousand per request.
 
-use crate::memory::{discarded, is_folder};
+use crate::memory::{discarded, is_folder, notify_mark};
 use crate::note;
-use crate::text::read_html;
+use crate::text::{names_address, read_html};
 use crate::*;
 use cml::convention::id::Id;
 use cmll::{AccountId, Call, Client, Login, Value, capability};
@@ -273,6 +273,9 @@ impl Jmap {
         if q.unread {
             all.push(json!({"notKeyword": "$seen"}));
         }
+        if q.notify {
+            all.push(json!({"hasKeyword": "$notify"}));
+        }
         if q.unanswered {
             all.push(json!({"notKeyword": "$answered"}));
         }
@@ -421,11 +424,15 @@ impl Jmap {
             .into_iter()
             .flatten()
             .filter_map(|(k, val)| {
-                (val == true)
-                    .then(|| serde_json::from_value::<Flag>(json!(k.strip_prefix('$')?)).ok())
-                    .flatten()
+                if val != true {
+                    return None;
+                }
+                if k == "$notify" {
+                    return Some(notify_mark());
+                }
+                let known = serde_json::from_value::<Flag>(json!(k.strip_prefix('$')?));
+                known.ok().map(Into::into)
             })
-            .map(Into::into)
             .collect();
         let list_id = v[LIST_ID].as_str().map(|s| s.trim().to_owned());
         let unsubscribe = !v[UNSUBSCRIBE].is_null();
@@ -570,6 +577,25 @@ fn utc(t: Instant) -> String {
 }
 
 /// The text of a body as the server gave it: plain parts as they are, HTML parts made readable.
+/// What [`body_text`] reads. `htmlBody` only for the links: of a mail with a plain and an HTML
+/// version, `textBody` is the plain one, which need not hold the link of a button.
+const TEXT_PROPERTIES: [&str; 4] = ["id", "textBody", "htmlBody", "bodyValues"];
+
+/// Whether an HTML version beside the text holds a link a person can click.
+fn html_links(v: &Value) -> bool {
+    v["htmlBody"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| {
+            part["type"]
+                .as_str()
+                .is_some_and(|t| t.eq_ignore_ascii_case("text/html"))
+        })
+        .filter_map(|part| v["bodyValues"][part["partId"].as_str()?]["value"].as_str())
+        .any(|html| read_html(html).link)
+}
+
 fn body_text(v: &Value) -> Text {
     let parts = v["textBody"]
         .as_array()
@@ -593,6 +619,7 @@ fn body_text(v: &Value) -> Text {
         {
             let read = read_html(text);
             out.partly |= read.partly;
+            out.link |= read.link;
             all.push(read.text);
             if !read.hidden.is_empty() {
                 hidden.push(read.hidden);
@@ -603,6 +630,7 @@ fn body_text(v: &Value) -> Text {
     }
     out.text = all.join("\n");
     out.hidden = hidden.join("\n");
+    out.link = out.link || names_address(&out.text) || html_links(v);
     out
 }
 
@@ -980,8 +1008,9 @@ impl MailStore for Jmap {
             .map(|(i, some)| {
                 let args = self.args(json!({
                     "ids": some,
-                    "properties": ["id", "textBody", "bodyValues"],
+                    "properties": TEXT_PROPERTIES,
                     "fetchTextBodyValues": true,
+                    "fetchHTMLBodyValues": true,
                     "maxBodyValueBytes": BODY_BYTES,
                 }));
                 Call::new("Email/get", args, i.to_string())
@@ -1496,10 +1525,8 @@ impl Jmap {
 
     /// The text bodies of these messages, each part cut after `max` bytes if given.
     fn bodies(&self, handles: &[String], max: Option<usize>) -> Result<HashMap<String, Text>> {
-        let mut args = self.args(
-            json!({"ids": handles, "properties": ["id", "textBody", "bodyValues"],
-            "fetchTextBodyValues": true}),
-        );
+        let mut args = self.args(json!({"ids": handles, "properties": TEXT_PROPERTIES,
+            "fetchTextBodyValues": true, "fetchHTMLBodyValues": true}));
         if let Some(max) = max {
             args["maxBodyValueBytes"] = json!(max);
         }
