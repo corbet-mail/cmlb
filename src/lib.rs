@@ -13,6 +13,7 @@ pub mod contract;
 mod edit;
 mod jmap;
 mod memory;
+mod note;
 mod text;
 
 pub use cml::convention::time::Instant;

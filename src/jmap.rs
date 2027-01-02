@@ -6,6 +6,7 @@
 //! `From` of every matching message, several thousand per request.
 
 use crate::memory::{discarded, is_folder};
+use crate::note;
 use crate::text::read_html;
 use crate::*;
 use cml::convention::id::Id;
@@ -21,6 +22,9 @@ const LIST_ID: &str = "header:List-Id:asText";
 const UNSUBSCRIBE: &str = "header:List-Unsubscribe:asURLs";
 const AUTO: &str = "header:Auto-Submitted:asText";
 const PRECEDENCE: &str = "header:Precedence:asText";
+/// Every `From` line. `from` is only the last one (RFC 8621 section 4.1.3), which is not enough to
+/// say who a mail is from when there are two.
+const EVERY_FROM: &str = "header:From:asAddresses:all";
 
 const PROPERTIES: &[&str] = &[
     "id",
@@ -41,6 +45,9 @@ const PROPERTIES: &[&str] = &[
     "preview",
     "hasAttachment",
     "attachments",
+    // all lines in their order: where a line stands says who wrote it (see `note`)
+    "headers",
+    EVERY_FROM,
     LIST_ID,
     UNSUBSCRIBE,
     AUTO,
@@ -57,6 +64,8 @@ fn failed(e: cmll::Error) -> Error {
 
 pub struct Jmap {
     client: Client,
+    /// The id the entrance writes its note with; see [`Jmap::with_entrance`].
+    entrance: Option<String>,
     account: AccountId,
     /// The account's name: part of every id.
     name: String,
@@ -73,12 +82,24 @@ impl Jmap {
         let id = client.account(account).map_err(failed)?;
         Ok(Jmap {
             client,
+            entrance: None,
             account: id,
             name: account.to_owned(),
             folders: None,
             pinned: false,
             known: HashMap::new(),
         })
+    }
+
+    /// Names the server that takes our mail in, by the id it writes in its notes (the
+    /// `authserv-id` of RFC 8601, such as `mx.example.org`). Without it no sender is proven.
+    ///
+    /// The note is its `ARC-Authentication-Results`. The entrance has to write one on every mail,
+    /// and no mail may reach the mailbox past it: otherwise a sender's own line would be the
+    /// topmost one.
+    pub fn with_entrance(mut self, authserv_id: &str) -> Jmap {
+        self.entrance = Some(authserv_id.to_owned());
+        self
     }
 
     fn page_size(&self) -> usize {
@@ -428,6 +449,20 @@ impl Jmap {
                 size: a["size"].as_u64().unwrap_or(0),
             })
             .collect();
+        let lines = || {
+            v["headers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|h| Some((h["name"].as_str()?, h["value"].as_str()?)))
+        };
+        // one line with one address, or nobody in particular
+        let one_from = v[EVERY_FROM]
+            .as_array()
+            .filter(|all| all.len() == 1)
+            .and_then(|all| all[0].as_array())
+            .filter(|line| line.len() == 1)
+            .and_then(|line| line[0]["email"].as_str());
         let message = Message {
             id: Id::from(id),
             owner: cml::noun::Owner::Mailbox(Id::from(stable_id("mailbox", &name, ""))),
@@ -443,8 +478,8 @@ impl Jmap {
             cc: who("cc"),
             bcc: who("bcc"),
             reply_to: who("replyTo"),
-            sent_to: None,
-            proof: Default::default(),
+            sent_to: note::sent_to(lines()),
+            proof: note::proof(lines(), self.entrance.as_deref(), one_from),
             sent_at: v["sentAt"].as_str().and_then(|s| Instant::parse(s).ok()),
             received_at: received,
             subject,
