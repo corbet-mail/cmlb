@@ -8,8 +8,8 @@ repository = "https://git.corbet.ch/corbet-mail/cmlb"
 publish = false
 
 [dependencies]
-cml = { git = "https://git.corbet.ch/corbet-mail/cml.git", rev = "acb0079368b067b10fc4a87a6143db3b35fe0550" }
-cmll = { git = "https://git.corbet.ch/corbet-mail/cmll.git", rev = "01794d2cb2f545bf031cdd845a8b0ff65bba36a2" }
+cml = { git = "https://git.corbet.ch/corbet-mail/cml.git", branch = "main" }
+cmll = { git = "https://git.corbet.ch/corbet-mail/cmll.git", branch = "main" }
 serde_json = "1"
 sha2 = "0.11"
 html5ever = "0.40"

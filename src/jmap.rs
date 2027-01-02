@@ -440,6 +440,8 @@ impl Jmap {
             cc: who("cc"),
             bcc: who("bcc"),
             reply_to: who("replyTo"),
+            sent_to: None,
+            proof: Default::default(),
             sent_at: v["sentAt"].as_str().and_then(|s| Instant::parse(s).ok()),
             received_at: received,
             subject,
