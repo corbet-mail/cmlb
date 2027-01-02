@@ -1,10 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
 // SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 
-//! What every [`MailStore`] must answer. Fill a store with [`mails`], then call [`check`]. The mail is made
-//! up, in the `.test` domains.
+//! What every [`MailStore`] must answer: fill a store with [`mails`], then call [`check`]; and what every
+//! [`MailEdit`] must do: [`check_edit`]. The mail is made up, in the `.test` domains.
 
 use crate::*;
+
+mod edit;
+pub use edit::{check as check_edit, original};
 
 /// One made-up message of the suite, plain text.
 pub struct Sample {

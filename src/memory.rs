@@ -6,7 +6,9 @@
 
 use crate::*;
 use cml::convention::id::Id;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+mod edit;
 
 /// One message and what a [`Message`] does not carry.
 #[derive(Clone, Debug)]
@@ -27,6 +29,14 @@ pub struct Memory {
     /// Newest first.
     mail: Vec<Stored>,
     by_key: HashMap<String, usize>,
+    /// What [`MailEdit::original`] gives, by handle.
+    originals: HashMap<String, Vec<u8>>,
+    /// The other mailboxes of the same sign-in, by account name.
+    others: BTreeMap<String, Memory>,
+    /// The handle of every change, in order: a state is a place in it.
+    log: Vec<String>,
+    /// Counts up when the log is forgotten, so that states from before are not taken.
+    era: u64,
 }
 
 /// Whether every word of `needle` is in `text`'s words. A needle without words is in nothing.
@@ -86,7 +96,19 @@ pub fn discarded<'a>(
 }
 
 impl Memory {
-    pub fn new(folders: Vec<Folder>, mut mail: Vec<Stored>) -> Memory {
+    pub fn new(folders: Vec<Folder>, mail: Vec<Stored>) -> Memory {
+        let mut memory = Memory {
+            folders,
+            mail,
+            ..Memory::default()
+        };
+        memory.index();
+        memory
+    }
+
+    /// Brings `mail` into order and `by_key` with it.
+    fn index(&mut self) {
+        let mail = &mut self.mail;
         // unknown dates last
         mail.sort_by(|a, b| {
             (!b.undated, b.message.received_at, &a.handle).cmp(&(
@@ -103,11 +125,7 @@ impl Memory {
         for (i, s) in mail.iter().enumerate() {
             by_key.insert(s.handle.clone(), i);
         }
-        Memory {
-            folders,
-            mail,
-            by_key,
-        }
+        self.by_key = by_key;
     }
 
     fn hit(&self, s: &Stored) -> Hit {
@@ -200,7 +218,7 @@ impl Memory {
     fn find(&self, key: &str) -> Result<&Stored> {
         match self.by_key.get(key) {
             Some(&i) => Ok(&self.mail[i]),
-            None => Err(Error::from(NO_MESSAGE)),
+            None => Err(Error::no_message()),
         }
     }
 }

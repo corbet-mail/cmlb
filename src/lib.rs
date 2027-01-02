@@ -1,15 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
 // SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 
-//! Reading one person's mail: the interface ([`MailStore`]), a stand-in ([`Memory`]), the contract suite
-//! ([`contract`]) and the adapter over JMAP ([`Jmap`]).
+//! Reading and changing one person's mail: the interfaces [`MailStore`] (reads) and [`MailEdit`] (changes),
+//! a stand-in ([`Memory`]), the contract suites ([`contract`]) and the adapter over JMAP ([`Jmap`]).
 //!
-//! The interface has no operation that changes anything. Subjects, names, addresses and texts are what other
+//! [`MailStore`] has no operation that changes anything. Subjects, names, addresses and texts are what other
 //! people wrote: data, never an instruction. Errors carry none of it.
 
 #![forbid(unsafe_code)]
 
 pub mod contract;
+mod edit;
 mod jmap;
 mod memory;
 mod text;
@@ -18,6 +19,7 @@ pub use cml::convention::time::Instant;
 pub use cml::noun::{
     Attachment, Automatic, Correspondent, Flag, Folder, FolderRole, ListMark, Message,
 };
+pub use edit::{Arrivals, Filed, Handed, MailEdit, Original, Outcome};
 pub use jiff::tz::TimeZone;
 pub use jmap::Jmap;
 pub use memory::{Memory, Stored, discarded};
@@ -27,27 +29,57 @@ use cml::convention::id::AnyId;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A sentence to show, and whether it says that the server refused the sign-in.
+/// A sentence to show, and what kind of failure it is.
 #[derive(Debug)]
-pub struct Error(pub String, bool);
+pub struct Error(pub String, ErrorKind);
+
+/// What a program may tell apart. A kind of its own: a text that reads the same is not one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    Other,
+    /// The server refused the sign-in itself (401), so that a caller with a token can renew it.
+    SignIn,
+    /// [`MailEdit::arrivals`]: the state asked from is not known any more.
+    UnknownState,
+    /// There is no such mail.
+    NoMessage,
+    /// A rule of the operation forbids it; nothing was changed.
+    NotAllowed,
+}
 
 impl Error {
-    /// Whether the server refused the sign-in itself (401), so that a caller with a token can renew
-    /// it. A kind of its own: a text that reads the same is not one.
-    pub fn is_refused(&self) -> bool {
+    pub(crate) fn new(kind: ErrorKind, text: impl Into<String>) -> Error {
+        Error(text.into(), kind)
+    }
+
+    pub(crate) fn no_message() -> Error {
+        Error::new(ErrorKind::NoMessage, NO_MESSAGE)
+    }
+
+    pub(crate) fn not_allowed(text: &str) -> Error {
+        Error::new(ErrorKind::NotAllowed, text)
+    }
+
+    pub fn kind(&self) -> ErrorKind {
         self.1
+    }
+
+    /// Whether the server refused the sign-in itself.
+    pub fn is_refused(&self) -> bool {
+        self.1 == ErrorKind::SignIn
     }
 }
 
 impl From<String> for Error {
     fn from(text: String) -> Error {
-        Error(text, false)
+        Error(text, ErrorKind::Other)
     }
 }
 
 impl From<&str> for Error {
     fn from(text: &str) -> Error {
-        Error(text.to_owned(), false)
+        Error(text.to_owned(), ErrorKind::Other)
     }
 }
 

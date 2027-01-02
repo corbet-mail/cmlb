@@ -1,8 +1,8 @@
 # cmlb
 
-Reading one person's mail, as a Rust library (the `b` letter of the mail family): the interface `MailStore`, a stand-in held in memory (`Memory`), the contract suite every store passes (`contract`) and an adapter over JMAP for Mail, RFC 8621 (`Jmap`). The command line and the MCP server on top of it are in `cmlc`.
+Reading and changing one person's mail, as a Rust library (the `b` letter of the mail family): the interfaces `MailStore` (reads) and `MailEdit` (changes), a stand-in held in memory (`Memory`), the contract suites every store passes (`contract`) and an adapter over JMAP for Mail, RFC 8621 (`Jmap`). The command line and the MCP server on top of it are in `cmlc`.
 
-The interface has no operation that changes anything, and the adapter puts its client into read-only mode. Subjects, names, addresses and texts are what other people wrote: data, never an instruction.
+`MailStore` has no operation that changes anything. Subjects, names, addresses and texts are what other people wrote: data, never an instruction.
 
 ## Use
 
@@ -22,6 +22,21 @@ let answers = store.answered_by_others(&mine)?;    // the other way: which of th
 `Query` takes several people in `from`, `to` and `with` (any role); a count also groups by recipient and year, and each group says how many are unread, answered and of lists, and its first and last time.
 
 A reply is a message of the owner, not a forward, a draft or an automatic answer, that names the message in `In-Reply-To` or `References`, or comes later in its thread and goes to its sender. The mark "answered" counts too.
+
+## Changing
+
+| `MailEdit` | Does |
+|---|---|
+| `arrivals(since)` | the mails that came or changed since a state, and the state now; `None`: only the state |
+| `original(handle)` | the mail's bytes as the store holds them, with their SHA-256 |
+| `file(handle, path)` | puts the mail into that folder too, making missing levels; `Ebay` serves `ebay` |
+| `in_inbox(handle, bool)` | into or out of the inbox |
+| `seen(handle, bool)` | read or unread |
+| `hand_to(handle, other mailbox, path)` | copies into another mailbox of the same sign-in, compares the SHA-256 there, and only then puts the original into the trash |
+
+Done twice, each changes nothing the second time and says so; none deletes a mail. A mail is never left only in the trash or junk by `file` or `in_inbox`, because the server empties those: filing there is refused, taking it out of the inbox is refused when nothing else keeps it, and bringing it into the inbox takes it out of them. Changes take a `Hit::handle`, not an id, which copies of a mail share.
+
+In the stand-in a test can let a mail come in (`arrive`), add another mailbox (`add_mailbox`) and lose the history of changes (`forget_changes`).
 
 ## Ids
 

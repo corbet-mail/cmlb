@@ -89,6 +89,103 @@ fn stand_in_keeps_the_contract() {
     contract::check(&mut Memory::new(folders, mail), true);
 }
 
+/// The contract's mail with its bytes, a trash, and a second mailbox.
+fn editable() -> Memory {
+    let folders = vec![
+        folder(FolderRole::Inbox, "Inbox"),
+        folder(FolderRole::Sent, "Sent Items"),
+        folder(FolderRole::Junk, "Junk Mail"),
+        folder(FolderRole::Trash, "Deleted Items"),
+    ];
+    let mail: Vec<Stored> = contract::mails()
+        .iter()
+        .enumerate()
+        .map(|(n, s)| stored(n, s, &folders))
+        .collect();
+    let mut memory = Memory::new(folders, mail);
+    for (n, s) in contract::mails().iter().enumerate() {
+        memory.set_original(&format!("m{n}"), contract::original(s));
+    }
+    let other = vec![
+        folder(FolderRole::Inbox, "Inbox"),
+        folder(FolderRole::Junk, "Junk Mail"),
+        folder(FolderRole::Trash, "Deleted Items"),
+    ];
+    memory.add_mailbox(OTHER, Memory::new(other, Vec::new()));
+    memory
+}
+
+const OTHER: &str = "two@example.test";
+
+/// All that lies in the mailbox, junk and trash too.
+fn all(store: &mut Memory) -> Vec<Hit> {
+    let query = Query {
+        everywhere: true,
+        ..Query::default()
+    };
+    store.search(&query, 0, 100).unwrap().items
+}
+
+#[test]
+fn stand_in_keeps_the_editing_contract() {
+    contract::check_edit(&mut editable(), OTHER, |memory| {
+        all(memory.mailbox(OTHER).unwrap())
+    });
+}
+
+#[test]
+fn a_mail_that_only_the_trash_would_keep_stays_in_the_inbox() {
+    let mut memory = editable();
+    let folders = memory.folders().unwrap();
+    let mut mail = all(&mut memory)
+        .into_iter()
+        .find(|h| h.message.subject == "Hello")
+        .unwrap();
+    let trash = folders
+        .iter()
+        .find(|f| f.folder.path == ["Deleted Items"])
+        .unwrap();
+    mail.message.folders.insert(trash.folder.id);
+    let stored = Stored {
+        message: mail.message,
+        handle: mail.handle.clone(),
+        thread: mail.thread,
+        text: None,
+        references: Vec::new(),
+        undated: false,
+    };
+    memory.arrive(stored, b"x".to_vec());
+    assert_eq!(
+        memory.in_inbox(&mail.handle, false).unwrap_err().kind(),
+        ErrorKind::NotAllowed
+    );
+    assert_eq!(memory.get(&mail.handle).unwrap().message.folders.len(), 2);
+}
+
+#[test]
+fn a_test_can_let_mail_arrive_and_lose_the_history() {
+    let mut memory = editable();
+    let state = memory.arrivals(None).unwrap().state;
+    let sample = &contract::mails()[0];
+    let mut new = stored(9, sample, &[folder(FolderRole::Inbox, "Inbox")]);
+    new.message.subject = "Later".into();
+    memory.arrive(new, contract::original(sample));
+    let came = memory.arrivals(Some(&state)).unwrap();
+    assert_eq!(came.handles, ["m9"]);
+    assert!(
+        memory
+            .arrivals(Some(&came.state))
+            .unwrap()
+            .handles
+            .is_empty()
+    );
+    memory.forget_changes();
+    assert_eq!(
+        memory.arrivals(Some(&came.state)).unwrap_err().kind(),
+        ErrorKind::UnknownState
+    );
+}
+
 #[test]
 fn ids_depend_on_account_and_standard_id_only() {
     let t = Instant::from_unix_ms(0).unwrap();

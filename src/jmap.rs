@@ -48,8 +48,11 @@ const PROPERTIES: &[&str] = &[
 ];
 
 fn failed(e: cmll::Error) -> Error {
-    let refused = matches!(e, cmll::Error::Unauthorized { status: 401 });
-    Error(e.to_string(), refused)
+    let kind = match e {
+        cmll::Error::Unauthorized { status: 401 } => ErrorKind::SignIn,
+        _ => ErrorKind::Other,
+    };
+    Error::new(kind, e.to_string())
 }
 
 pub struct Jmap {
@@ -506,7 +509,7 @@ impl Jmap {
                 }
             },
         )?;
-        let found = found.ok_or_else(|| Error::from(NO_MESSAGE))?;
+        let found = found.ok_or_else(Error::no_message)?;
         self.known.insert(key.to_owned(), found.clone());
         Ok(found)
     }
@@ -635,7 +638,7 @@ impl MailStore for Jmap {
         let answers = self.call(&[self.get_call(json!([handle]), PROPERTIES, "g")])?;
         self.hits(&answers[0]["list"])?
             .pop()
-            .ok_or_else(|| Error::from(NO_MESSAGE))
+            .ok_or_else(Error::no_message)
     }
 
     fn thread(&mut self, key: &str) -> Result<Vec<Hit>> {
@@ -658,7 +661,7 @@ impl MailStore for Jmap {
             .collect();
         let mut all = self.get_hits_chunked(&email_ids)?;
         if all.is_empty() {
-            return Err(Error::from(NO_MESSAGE));
+            return Err(Error::no_message());
         }
         all.sort_by(|a, b| {
             (a.message.received_at, &a.handle).cmp(&(b.message.received_at, &b.handle))
@@ -953,7 +956,7 @@ impl MailStore for Jmap {
                     .get(h)
                     .cloned()
                     .map(Some)
-                    .ok_or_else(|| Error::from(NO_MESSAGE))
+                    .ok_or_else(Error::no_message)
             })
             .collect()
     }
@@ -970,7 +973,7 @@ impl MailStore for Jmap {
         found
             .remove(&handle)
             .map(Some)
-            .ok_or_else(|| Error::from(NO_MESSAGE))
+            .ok_or_else(Error::no_message)
     }
 
     fn replied(&mut self, hits: &[Hit]) -> Result<Replies> {
