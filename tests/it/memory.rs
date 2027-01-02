@@ -102,7 +102,7 @@ fn editable() -> Memory {
         .enumerate()
         .map(|(n, s)| stored(n, s, &folders))
         .collect();
-    let mut memory = Memory::new(folders, mail);
+    let mut memory = Memory::new(folders, mail).named(contract::OWNER);
     for (n, s) in contract::mails().iter().enumerate() {
         memory.set_original(&format!("m{n}"), contract::original(s));
     }
@@ -155,10 +155,13 @@ fn a_mail_that_only_the_trash_would_keep_stays_in_the_inbox() {
         undated: false,
     };
     memory.arrive(stored, b"x".to_vec());
-    assert_eq!(
-        memory.in_inbox(&mail.handle, false).unwrap_err().kind(),
-        ErrorKind::NotAllowed
-    );
+    for refused in [
+        memory.in_inbox(&mail.handle, false).unwrap_err(),
+        memory.in_inbox(&mail.handle, true).unwrap_err(),
+        memory.file(&mail.handle, &["Keep".into()]).unwrap_err(),
+    ] {
+        assert_eq!(refused.kind(), ErrorKind::Discarded);
+    }
     assert_eq!(memory.get(&mail.handle).unwrap().message.folders.len(), 2);
 }
 
@@ -1149,4 +1152,114 @@ fn filtered_subject_reply_stays_ambiguous() {
     let m4 = store.get("fsh4").unwrap();
     assert_eq!(store.answered_by_others(&[m1]).unwrap(), vec![false]);
     assert_eq!(store.answered_by_others(&[m4]).unwrap(), vec![true]);
+}
+
+#[test]
+fn the_stand_in_takes_no_copy_for_one_that_a_server_would_not() {
+    let path = vec!["From".to_owned(), "One".to_owned()];
+    let mut memory = editable();
+    let hello = all(&mut memory)
+        .into_iter()
+        .find(|h| h.message.subject == "Hello")
+        .unwrap();
+    memory.hand_to(&hello.handle, OTHER, &path).unwrap();
+    let other = memory.mailbox(OTHER).unwrap();
+    let copy = all(other).remove(0);
+    let folders = other.folders().unwrap();
+    let id = |name: &str| {
+        let found = folders.iter().find(|f| f.folder.path == [name]);
+        found.unwrap().folder.id
+    };
+    let (inbox, junk) = (id("Inbox"), id("Junk Mail"));
+    // in junk too, marked for removal, or received at another second
+    for spoil in 0..3 {
+        let mut stored = Stored {
+            message: copy.message.clone(),
+            handle: copy.handle.clone(),
+            thread: copy.thread.clone(),
+            text: None,
+            references: Vec::new(),
+            undated: false,
+        };
+        match spoil {
+            0 => stored.message.folders = [inbox, junk].into(),
+            1 => {
+                let mark = cml::convention::page::Open::Unknown("deleted".into());
+                stored.message.flags.insert(mark);
+            }
+            _ => {
+                let at = stored.message.received_at.unix_ms() + 1000;
+                stored.message.received_at = Instant::from_unix_ms(at).unwrap();
+            }
+        }
+        let other = memory.mailbox(OTHER).unwrap();
+        let bytes = other.original(&copy.handle).unwrap().bytes;
+        let before = all(other).len();
+        // only this one is there: each run starts from it alone being the candidate
+        for made in all(other) {
+            if made.handle != copy.handle {
+                let mut gone = Stored {
+                    message: made.message,
+                    handle: made.handle,
+                    thread: made.thread,
+                    text: None,
+                    references: Vec::new(),
+                    undated: false,
+                };
+                gone.message.folders = [junk].into();
+                other.arrive(gone, bytes.clone());
+            }
+        }
+        other.arrive(stored, bytes);
+        let handed = memory.hand_to(&hello.handle, OTHER, &path).unwrap();
+        assert!(handed.copied, "{spoil}");
+        assert_eq!(all(memory.mailbox(OTHER).unwrap()).len(), before + 1);
+    }
+}
+
+#[test]
+fn a_change_moves_the_state_of_a_search_on() {
+    let mut memory = editable();
+    let state = |m: &mut Memory| m.search(&Query::default(), 0, 1).unwrap().state;
+    let hello = all(&mut memory)
+        .into_iter()
+        .find(|h| h.message.subject == "Hello")
+        .unwrap();
+    let before = state(&mut memory);
+    memory.seen(&hello.handle, false).unwrap();
+    assert_ne!(state(&mut memory), before);
+}
+
+#[test]
+fn debug_shows_no_words_of_a_mail() {
+    let mut memory = editable();
+    let query = Query {
+        text: Some("secretword".into()),
+        from: vec!["somebody@sender.test".into()],
+        folder: Some("Private".into()),
+        everywhere: true,
+        ..Query::default()
+    };
+    let every = all(&mut memory);
+    let counted = memory.count(&Query::default(), Group::Sender).unwrap();
+    let folders = memory.folders().unwrap();
+    let texts = memory
+        .texts(&every.iter().map(|h| h.handle.clone()).collect::<Vec<_>>())
+        .unwrap();
+    let shown = format!("{memory:?} {query:?} {every:?} {counted:?} {folders:?} {texts:?}");
+    let words = contract::mails()
+        .iter()
+        .flat_map(|s| [s.subject, s.from.0, s.from.1, s.to, s.text])
+        .chain([
+            "secretword",
+            "somebody",
+            "Private",
+            "Inbox",
+            "Deleted",
+            OTHER,
+        ])
+        .collect::<Vec<_>>();
+    for word in words {
+        assert!(!shown.contains(word), "{word}");
+    }
 }

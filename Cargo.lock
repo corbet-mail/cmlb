@@ -48,7 +48,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "cml"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-mail/cml.git?branch=main#364fa1bbd086f4cba0762c7b4580498d7b3de813"
+source = "git+https://git.corbet.ch/corbet-mail/cml.git?branch=main#79b881bf36d17c07dacbf8bc753e911e34f69586"
 dependencies = [
  "getrandom 0.4.4",
  "serde",

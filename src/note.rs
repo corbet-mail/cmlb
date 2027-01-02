@@ -13,36 +13,46 @@ use cml::noun::{EmailAddress, Proof};
 const DELIVERED: &str = "Delivered-To";
 const ORIGINAL: &str = "X-Original-To";
 const NOTE: &str = "ARC-Authentication-Results";
+/// A server that takes a mail in writes one above what came with it.
+const RECEIVED: &str = "Received";
 
 /// The address of ours the mail was sent to. `headers` are all lines of the mail from the top,
 /// name and value.
 ///
-/// That is the topmost `Delivered-To`. But a server that delivers to another address than the one
-/// it was given (`shop+blue@` to the account `shop@`) puts only the account there, and the address
-/// as given in `X-Original-To` directly above: that one is taken, as its tags say the folder. A
-/// line of that name anywhere else came with the mail.
+/// Read only above the first `Received` line: what stands there was written by the server that
+/// keeps the mail, after all that came with it. A mail without such a line has no such part, and
+/// nothing is told from it. There, `X-Original-To` before `Delivered-To`: a server that delivers to
+/// another address than the one it was given (`shop+blue@` to the account `shop@`) may put only the
+/// account into `Delivered-To`, and the tags of the address say the folder.
 pub(crate) fn sent_to<'a>(
     headers: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Option<EmailAddress> {
-    let mut above: Option<&str> = None;
+    let (mut original, mut delivered) = (None, None);
+    let mut received = false;
     for (name, value) in headers {
-        if name.eq_ignore_ascii_case(DELIVERED) {
-            let value = above.unwrap_or(value).trim();
-            let value = value
-                .strip_prefix('<')
-                .and_then(|v| v.strip_suffix('>'))
-                .unwrap_or(value);
-            return EmailAddress::parse(value).ok();
+        if name.eq_ignore_ascii_case(RECEIVED) {
+            received = true;
+            break;
         }
-        above = name.eq_ignore_ascii_case(ORIGINAL).then_some(value);
+        if name.eq_ignore_ascii_case(ORIGINAL) {
+            original.get_or_insert(value);
+        } else if name.eq_ignore_ascii_case(DELIVERED) {
+            delivered.get_or_insert(value);
+        }
     }
-    None
+    let value = original.or(delivered).filter(|_| received)?.trim();
+    let value = value
+        .strip_prefix('<')
+        .and_then(|v| v.strip_suffix('>'))
+        .unwrap_or(value);
+    EmailAddress::parse(value).ok()
 }
 
 /// Whether the sender is proven, by the note of the entrance named `authserv_id`.
 ///
 /// Only the topmost note is read, and only if it carries that id: one further down, or with
-/// another id, was written by somebody else. `from` is the address of the one `From` line of one
+/// another id, was written by somebody else. A note that cannot be read whole by its grammar, or
+/// that can be read two ways, says nothing. `from` is the address of the one `From` line of one
 /// address; `None` when there is not exactly that.
 pub(crate) fn proof<'a>(
     headers: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -58,46 +68,54 @@ pub(crate) fn proof<'a>(
     let Some(results) = note.and_then(|(_, value)| read(value, ours)) else {
         return Proof::Unknown;
     };
-    let Some(domain) = from.and_then(domain_of) else {
+    let Some(domain) = from
+        .and_then(|a| a.rsplit_once('@'))
+        .and_then(|a| name_of(a.1))
+    else {
         return Proof::Failed;
+    };
+    // the entrance found the domain's own rule broken: nothing weaker stands in for it
+    if results
+        .iter()
+        .any(|r| r.method == "dmarc" && r.result == "fail")
+    {
+        return Proof::Failed;
+    }
+    let passed = |method: &str, property: &str, proves: &dyn Fn(&str) -> bool| {
+        results.iter().any(|r| {
+            r.method == method
+                && r.result == "pass"
+                && r.domain(property).is_some_and(|d| proves(&d))
+        })
     };
     let proven = |by: &str| Proof::Proven {
         by: by.to_owned(),
         domain: domain.clone(),
     };
-    let passed = |method: &'static str| {
-        results
-            .iter()
-            .filter(move |r| r.method == method && r.result == "pass")
-    };
-    // a pass that names another `From` than the one read here is about another reading of the mail
-    if passed("dmarc").any(|r| {
-        r.property("header.from")
-            .is_none_or(|v| domain_of(v).as_ref() == Some(&domain))
-    }) {
+    // a pass that names another `From` than the one read here, or none, is about another reading
+    if passed("dmarc", "header.from", &|d| d == domain) {
         return proven("dmarc");
     }
-    let dkim = |r: &Resinfo| {
-        r.property("header.d")
-            .or_else(|| r.property("header.i"))
-            .and_then(domain_of)
-    };
-    if passed("dkim").any(|r| dkim(r).is_some_and(|signer| covers(&signer, &domain))) {
+    // the signing domain only: `header.i` may name anything below it
+    if passed("dkim", "header.d", &|signer| covers(signer, &domain)) {
         return proven("dkim");
     }
     // the sender of the envelope, not the greeting (`smtp.helo`): as DMARC counts it
-    let spf = |r: &Resinfo| r.property("smtp.mailfrom").and_then(domain_of);
-    if passed("spf").any(|r| spf(r).is_some_and(|sender| covers(&sender, &domain))) {
+    if passed("spf", "smtp.mailfrom", &|sender| covers(sender, &domain)) {
         return proven("spf");
     }
     Proof::Failed
 }
 
-/// The domain of an address, or a domain as it is, in lower case.
-fn domain_of(text: &str) -> Option<String> {
-    let domain = text.rsplit_once('@').map_or(text, |(_, d)| d);
-    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-    (!domain.is_empty()).then_some(domain)
+/// A domain name in lower case without a final dot; `None` if it cannot be one.
+fn name_of(text: &str) -> Option<String> {
+    let name = text.strip_suffix('.').unwrap_or(text).to_ascii_lowercase();
+    let plain = |c: char| !c.is_whitespace() && !c.is_control() && !"@()<>[]\\\",;:".contains(c);
+    (!name.is_empty()
+        && name
+            .split('.')
+            .all(|l| !l.is_empty() && l.chars().all(plain)))
+    .then_some(name)
 }
 
 /// Whether what is proven for `proven` holds for `from`: the same domain, or one above it that
@@ -117,123 +135,187 @@ fn covers(proven: &str, from: &str) -> bool {
 struct Resinfo {
     method: String,
     result: String,
-    properties: Vec<(String, String)>,
+    properties: Vec<Property>,
+}
+
+/// `ptype.property=value`, the value as the grammar reads it: a word or quoted string, or an
+/// address of which the part behind the `@` is kept apart.
+struct Property {
+    name: String,
+    value: String,
+    quoted: bool,
+    /// What stands behind the `@` of an address.
+    at: Option<String>,
 }
 
 impl Resinfo {
-    fn property(&self, name: &str) -> Option<&str> {
-        self.properties
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.as_str())
+    /// The domain a property names: that of an address, or the value where it is no address.
+    fn domain(&self, property: &str) -> Option<String> {
+        let found = self.properties.iter().find(|p| p.name == property)?;
+        match &found.at {
+            // `header.d` and `header.from` name a domain, not an address
+            Some(_) if property.starts_with("header.") => None,
+            Some(domain) => name_of(domain),
+            None if found.quoted && found.value.contains('@') => None,
+            None => name_of(&found.value),
+        }
     }
 }
 
-/// The results of a note of the server `ours`: `i=1; server [version]; method=result
-/// type.property=value; ...`. `None`: another server's, or not to be read.
+/// The results of a note of the server `ours` (RFC 8617 section 4.1.1 around RFC 8601 section
+/// 2.2): `i=1; server [version]; method=result [reason=text] type.property=value ...; ...`, with
+/// comments and folding anywhere between. `None`: another server's, or not to be read.
 fn read(value: &str, ours: &str) -> Option<Vec<Resinfo>> {
-    let mut parts = parts(value)?.into_iter();
-    let instance = pairs(&parts.next()?);
-    let [(i, Some(_))] = instance.as_slice() else {
-        return None;
+    let mut at = Cursor(value);
+    let mut instance = || {
+        let i = at.word("=;")?;
+        at.sign('=').filter(|_| i.eq_ignore_ascii_case("i"))?;
+        let number = at.word(";")?;
+        at.sign(';')?;
+        let digits = number.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| number.parse::<u32>().ok()).flatten()
     };
-    if !i.eq_ignore_ascii_case("i") {
+    if !(1..=50).contains(&instance()?) {
         return None;
     }
-    let server = pairs(&parts.next()?).into_iter().next()?.0;
+    let server = at.value(";")?.0;
     let same = |id: &str| id.trim_end_matches('.').to_ascii_lowercase();
     if same(&server) != same(ours) {
         return None;
     }
-    Some(
-        parts
-            .filter_map(|part| {
-                let mut pairs = pairs(&part).into_iter();
-                let (method, result) = pairs.next()?;
-                // `method/version`
-                let method = method.split('/').next()?.to_ascii_lowercase();
-                Some(Resinfo {
-                    method,
-                    result: result?.to_ascii_lowercase(),
-                    properties: pairs
-                        .filter_map(|(n, v)| Some((n.to_ascii_lowercase(), v?)))
-                        .collect(),
-                })
-            })
-            .collect(),
-    )
+    // a version of the grammar, if given, has to be the one read here
+    if !matches!(at.peek()?, None | Some(';')) && at.word(";")? != "1" {
+        return None;
+    }
+    let mut results = Vec::new();
+    while at.peek()?.is_some() {
+        at.sign(';')?;
+        if at.peek()?.is_none() {
+            break;
+        }
+        results.extend(resinfo(&mut at)?);
+    }
+    Some(results)
 }
 
-/// The text cut at its semicolons, comments taken out. A semicolon or a result inside a comment
-/// or a quoted string is that and nothing else: both can hold words the sender chose.
-fn parts(value: &str) -> Option<Vec<String>> {
-    let mut parts = vec![String::new()];
-    let (mut depth, mut quoted) = (0usize, false);
-    let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        let part = parts.last_mut()?;
-        match c {
-            '\\' if quoted || depth > 0 => {
-                let next = chars.next()?;
-                if quoted && depth == 0 {
-                    part.push(c);
-                    part.push(next);
+/// One result; `Some(None)` for the word `none`, which says there is none.
+fn resinfo(at: &mut Cursor) -> Option<Option<Resinfo>> {
+    let method = at.word("=;/")?.to_ascii_lowercase();
+    if method == "none" && matches!(at.peek()?, None | Some(';')) {
+        return Some(None);
+    }
+    if at.sign('/').is_some() && at.word("=;")? != "1" {
+        return None;
+    }
+    at.sign('=')?;
+    let result = at.word("=;")?.to_ascii_lowercase();
+    let mut properties: Vec<Property> = Vec::new();
+    while !matches!(at.peek()?, None | Some(';')) {
+        let mut name = at.word("=;.")?.to_ascii_lowercase();
+        if name == "reason" && at.sign('=').is_some() {
+            at.value(";")?;
+            continue;
+        }
+        at.sign('.')?;
+        name.push('.');
+        name.push_str(&at.word("=;")?.to_ascii_lowercase());
+        at.sign('=')?;
+        // an address may lack its local part; a word may go on as an address after a comment
+        let (value, quoted) = match at.peek()? {
+            Some('@') => (String::new(), false),
+            _ => at.value(";@")?,
+        };
+        let domain = match at.sign('@') {
+            Some(()) => Some(at.value(";@")?.0),
+            None => None,
+        };
+        if properties.iter().any(|p| p.name == name) {
+            return None;
+        }
+        properties.push(Property {
+            name,
+            value,
+            quoted,
+            at: domain,
+        });
+    }
+    Some(Some(Resinfo {
+        method,
+        result,
+        properties,
+    }))
+}
+
+/// A place in a header value. Comments and folding white space are skipped wherever the grammar
+/// allows them: both can hold words the sender chose, which are that and nothing else.
+struct Cursor<'a>(&'a str);
+
+impl<'a> Cursor<'a> {
+    /// The next character that counts, if any; `None`: a comment does not close.
+    fn peek(&mut self) -> Option<Option<char>> {
+        let mut depth = 0usize;
+        let mut chars = self.0.char_indices();
+        while let Some((n, c)) = chars.next() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.checked_sub(1)?,
+                '\\' if depth > 0 => {
+                    chars.next()?;
+                }
+                c if depth > 0 || c.is_whitespace() => {}
+                c => {
+                    self.0 = &self.0[n..];
+                    return Some(Some(c));
                 }
             }
-            '"' if depth == 0 => {
-                quoted = !quoted;
-                part.push(c);
-            }
-            '(' if !quoted => {
-                depth += 1;
-                part.push(' ');
-            }
-            ')' if !quoted => depth = depth.checked_sub(1)?,
-            _ if depth > 0 => {}
-            ';' if !quoted => parts.push(String::new()),
-            _ => part.push(c),
         }
+        // an error leaves the place as it is, so that it is met again by whoever asks next
+        if depth > 0 {
+            return None;
+        }
+        self.0 = "";
+        Some(None)
     }
-    (depth == 0 && !quoted).then_some(parts)
-}
 
-/// `name=value` pairs and bare words, with or without space around the `=`. A value may be quoted
-/// and may itself hold `=` (a signature's `header.b`).
-fn pairs(part: &str) -> Vec<(String, Option<String>)> {
-    let mut all = Vec::new();
-    let mut rest = part.trim_start();
-    while !rest.is_empty() {
+    /// Takes this character if it comes next.
+    fn sign(&mut self, sign: char) -> Option<()> {
+        if self.peek()? != Some(sign) {
+            return None;
+        }
+        self.0 = &self.0[sign.len_utf8()..];
+        Some(())
+    }
+
+    /// A word: up to white space, a comment, a quote or one of `ends`. Not empty.
+    fn word(&mut self, ends: &str) -> Option<&'a str> {
+        self.peek()?;
+        let rest: &'a str = self.0;
         let end = rest
-            .find(|c: char| c == '=' || c.is_whitespace())
+            .find(|c: char| c.is_whitespace() || "()\"".contains(c) || ends.contains(c))
             .unwrap_or(rest.len());
-        let name = rest[..end].to_owned();
-        rest = rest[end..].trim_start();
-        let Some(after) = rest.strip_prefix('=') else {
-            all.push((name, None));
-            continue;
-        };
-        let (value, left) = word(after.trim_start());
-        all.push((name, Some(value)));
-        rest = left.trim_start();
+        self.0 = &rest[end..];
+        (end > 0).then(|| &rest[..end])
     }
-    all
-}
 
-/// The next value, and what follows it. A quoted one loses its quotes; what is joined to it
-/// (`"a b"@example.org`) stays with it.
-fn word(text: &str) -> (String, &str) {
-    let mut out = String::new();
-    let mut quoted = false;
-    let mut chars = text.char_indices();
-    while let Some((at, c)) = chars.next() {
-        match c {
-            '"' => quoted = !quoted,
-            '\\' if quoted => out.extend(chars.next().map(|(_, c)| c)),
-            c if c.is_whitespace() && !quoted => return (out, &text[at..]),
-            c => out.push(c),
+    /// A word or a quoted string, and which it was.
+    fn value(&mut self, ends: &str) -> Option<(String, bool)> {
+        if self.peek()? != Some('"') {
+            return Some((self.word(ends)?.to_owned(), false));
         }
+        let mut out = String::new();
+        let mut chars = self.0.char_indices().skip(1);
+        while let Some((n, c)) = chars.next() {
+            match c {
+                '"' => {
+                    self.0 = &self.0[n + 1..];
+                    return Some((out, true));
+                }
+                '\\' => out.push(chars.next()?.1),
+                c => out.push(c),
+            }
+        }
+        None
     }
-    (out, "")
 }
 
 #[cfg(test)]
@@ -246,58 +328,63 @@ mod tests {
         sent_to(headers.iter().copied()).map(|a| a.as_str().to_owned())
     }
 
+    const ARRIVED: (&str, &str) = ("Received", " by entrance.example.org");
+
     #[test]
-    fn sent_to_is_the_topmost_delivery_line() {
+    fn sent_to_is_read_above_the_first_received_line() {
         assert_eq!(
             to(&[
+                ("Return-Path", " <a@example.org>"),
                 ("Delivered-To", " shop+blue@example.org"),
-                ("From", " a@example.org"),
+                ARRIVED,
                 ("Delivered-To", " forged+trash@example.org"),
             ]),
             Some("shop+blue@example.org".into())
         );
         assert_eq!(
-            to(&[("delivered-to", " <shop@Example.ORG>")]),
+            to(&[("delivered-to", " <shop@Example.ORG>"), ARRIVED]),
             Some("shop@example.org".into())
         );
+        // what came with the mail stands below a server's `Received`, whatever is missing above
+        for below in [
+            &[ARRIVED, ("Delivered-To", " shop+forged@example.org")][..],
+            &[ARRIVED, ("X-Original-To", " shop+forged@example.org")],
+            // and without such a line nothing tells the server's lines from the sender's
+            &[("Delivered-To", " shop+blue@example.org")],
+        ] {
+            assert_eq!(to(below), None, "{below:?}");
+        }
         // not an address: nothing further down stands in for it
         assert_eq!(
             to(&[
                 ("Delivered-To", " nobody"),
-                ("Delivered-To", " shop@example.org")
+                ("Delivered-To", " shop@example.org"),
+                ARRIVED
             ]),
             None
         );
-        assert_eq!(to(&[("To", " shop@example.org")]), None);
+        assert_eq!(to(&[("To", " shop@example.org"), ARRIVED]), None);
     }
 
     #[test]
-    fn the_address_as_given_counts_only_directly_above_the_delivery_line() {
+    fn the_address_as_given_comes_before_the_one_delivered_to() {
         assert_eq!(
             to(&[
-                ("Return-Path", " <a@example.org>"),
                 ("X-Original-To", " shop+blue+red@example.org"),
                 ("Delivered-To", " shop@example.org"),
+                ARRIVED,
+                ("X-Original-To", " shop+forged@example.org"),
             ]),
             Some("shop+blue+red@example.org".into())
         );
-        // one that came with the mail stands below the server's lines
         assert_eq!(
             to(&[
                 ("Delivered-To", " shop@example.org"),
+                ARRIVED,
                 ("X-Original-To", " shop+forged@example.org"),
             ]),
             Some("shop@example.org".into())
         );
-        assert_eq!(
-            to(&[
-                ("X-Original-To", " shop+old@example.org"),
-                ("Received", " by elsewhere"),
-                ("Delivered-To", " shop@example.org"),
-            ]),
-            Some("shop@example.org".into())
-        );
-        assert_eq!(to(&[("X-Original-To", " shop@example.org")]), None);
     }
 
     fn judged(note: &str, from: &str) -> Proof {
@@ -320,17 +407,29 @@ mod tests {
     #[test]
     fn dmarc_proves_the_domain_of_from() {
         assert_eq!(judged(FULL, "a@Sender.TEST"), by("dmarc", "sender.test"));
-        // about another From than the one read here
+        // about another From than the one read here, or about none
+        for other in ["dmarc=pass header.from=other.test", "dmarc=pass"] {
+            assert_eq!(
+                judged(&format!("i=1; {ENTRANCE}; {other}"), "a@sender.test"),
+                Proof::Failed,
+                "{other}"
+            );
+        }
+        // comments and folding stand wherever the grammar lets them
         assert_eq!(
             judged(
-                " i=1; mx.example.org; dmarc=pass header.from=other.test",
+                " i = 2 (x) ;MX.Example.ORG 1;\r\n DMARC/1 (y)= (z) Pass header (a; dmarc=fail) . from\r\n\t= Sender.test reason=\"a; b\";",
                 "a@sender.test"
             ),
-            Proof::Failed
-        );
-        assert_eq!(
-            judged(" i=2;MX.Example.ORG 1;DMARC=Pass", "a@sender.test"),
             by("dmarc", "sender.test")
+        );
+        // the domain's own rule was found broken: a signature of a domain above is no way round
+        assert_eq!(
+            judged(
+                "i=1; mx.example.org; dmarc=fail header.from=news.sender.test; dkim=pass header.d=sender.test; spf=pass smtp.mailfrom=sender.test",
+                "a@news.sender.test"
+            ),
+            Proof::Failed
         );
     }
 
@@ -366,15 +465,43 @@ mod tests {
                 Proof::Failed
             );
         }
-        assert_eq!(
-            judged(
-                "i=1; mx.example.org; dkim=pass header.i=@sender.test",
-                "a@sender.test"
-            ),
-            by("dkim", "sender.test")
-        );
+        // an address as the sender of the envelope, also one with a comment in it: what stands
+        // behind the `@` is the domain
+        for from in [
+            "a@sender.test",
+            "@sender.test",
+            "\"a b\"@sender.test",
+            "x (y) @ sender.test",
+        ] {
+            assert_eq!(
+                judged(
+                    &format!("i=1; mx.example.org; spf=pass smtp.mailfrom={from}"),
+                    "a@sender.test"
+                ),
+                by("spf", "sender.test"),
+                "{from}"
+            );
+        }
+        // the local part is no domain, whatever it looks like
+        for from in [
+            "sender.test(x)@other.test",
+            "sender.test @other.test",
+            "\"sender.test\" @other.test",
+            "\"a@sender.test\"",
+        ] {
+            assert_eq!(
+                judged(
+                    &format!("i=1; mx.example.org; spf=pass smtp.mailfrom={from}"),
+                    "a@sender.test"
+                ),
+                Proof::Failed,
+                "{from}"
+            );
+        }
         // the signer named is the one that counts, and the greeting is not the sender
         for note in [
+            "dkim=pass header.i=@sender.test",
+            "dkim=pass header.d=a@sender.test",
             "dkim=pass header.d=other.test header.i=@sender.test",
             "spf=pass smtp.helo=sender.test",
             "dkim=fail header.d=sender.test; spf=softfail smtp.mailfrom=sender.test; dmarc=fail",
@@ -410,8 +537,18 @@ mod tests {
                 "{note}"
             );
         }
-        // and one that does not close is not read at all
-        for note in ["dmarc=pass (", "dmarc=pass \"", "dmarc=pass )"] {
+        // and one that does not read whole, or reads two ways, is not read at all
+        for note in [
+            "dmarc=pass header.from=sender.test (",
+            "dmarc=pass header.from=\"sender.test",
+            "dmarc=pass header.from=sender.test )",
+            "dmarc=pass header.from=sender.test header.from=other.test",
+            "dmarc=pass header.from sender.test",
+            "dmarc=pass header.from=sender.test stray",
+            "dmarc/2=pass header.from=sender.test",
+            "dmarc header.from=sender.test",
+            "dmarc=pass header.from=sender.test; ; none",
+        ] {
             assert_eq!(
                 judged(&format!("i=1; {ENTRANCE}; {note}"), "a@sender.test"),
                 Proof::Unknown,
@@ -422,7 +559,7 @@ mod tests {
 
     #[test]
     fn only_the_topmost_note_of_our_own_entrance_counts() {
-        let good = "i=1; mx.example.org; dmarc=pass";
+        let good = "i=1; mx.example.org; dmarc=pass header.from=sender.test";
         let other = "i=2; mx.other.test; dmarc=pass";
         let name = "ARC-Authentication-Results";
         let from = Some("a@sender.test");
@@ -436,6 +573,11 @@ mod tests {
             Proof::Unknown
         );
         for unreadable in [
+            "i=0; mx.example.org; dmarc=pass header.from=sender.test",
+            "i=51; mx.example.org; dmarc=pass header.from=sender.test",
+            "i=+1; mx.example.org; dmarc=pass header.from=sender.test",
+            "i=one; mx.example.org; dmarc=pass header.from=sender.test",
+            "i=1; mx.example.org 2; dmarc=pass header.from=sender.test",
             "mx.example.org; dmarc=pass",
             "i=1; mx.example.org.other.test; dmarc=pass",
             "i=1",

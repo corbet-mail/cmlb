@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod contract;
+mod debug;
 mod edit;
 mod jmap;
 mod memory;
@@ -47,6 +48,16 @@ pub enum ErrorKind {
     NoMessage,
     /// A rule of the operation forbids it; nothing was changed.
     NotAllowed,
+    /// The mail lies in the trash or junk, which the server empties: nothing is changed about
+    /// where it lies.
+    Discarded,
+    /// The answer to a change got lost: it may or may not have been made. Look at the mail before
+    /// doing anything about it.
+    Unclear,
+    /// [`MailEdit::hand_to`]: this mail cannot be carried over unchanged. Do not try it again.
+    Altered,
+    /// Somebody else changed the mail or the mailbox each time. No mail is lost; try later.
+    Contended,
 }
 
 impl Error {
@@ -60,6 +71,13 @@ impl Error {
 
     pub(crate) fn not_allowed(text: &str) -> Error {
         Error::new(ErrorKind::NotAllowed, text)
+    }
+
+    pub(crate) fn discarded() -> Error {
+        Error::new(
+            ErrorKind::Discarded,
+            "the mail lies in the trash or junk, so where it lies is left as it is",
+        )
     }
 
     pub fn kind(&self) -> ErrorKind {
@@ -95,7 +113,7 @@ impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Which mail. Every filter given must hold.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Query {
     /// Whole words in subject, addresses or body; a server may also match their other forms.
     pub text: Option<String>,
@@ -140,7 +158,7 @@ pub enum Group {
 }
 
 /// A message and how this store finds it again.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Hit {
     pub message: Message,
     /// The store's own short id: fast, and only good for this store.
@@ -155,7 +173,7 @@ pub struct Hit {
 }
 
 /// The readable text of a message, and whether it is all of it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Text {
     /// What a person sees.
     pub text: String,
@@ -196,7 +214,7 @@ pub struct Found {
 }
 
 /// One group of a count.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct GroupCount {
     pub key: String,
     pub total: usize,
@@ -259,7 +277,7 @@ pub struct Counted {
     pub looked_at: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct FolderInfo {
     pub folder: Folder,
     pub total: usize,

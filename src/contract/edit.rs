@@ -190,7 +190,7 @@ pub fn check<S: MailEdit>(store: &mut S, other: &str, mut there: impl FnMut(&mut
     );
     assert_eq!(marked(store, false), std::slice::from_ref(&hello));
     let flags = store.get(&hello).expect("the mail").message.flags;
-    assert!(flags.contains(&crate::memory::notify_mark()));
+    assert!(flags.contains(&Flag::Notify.into()));
     assert!(marked(store, true).is_empty(), "it is read");
     assert_eq!(store.seen(&hello, false).expect("unread"), Outcome::Changed);
     assert_eq!(marked(store, true), std::slice::from_ref(&hello));
@@ -231,6 +231,12 @@ pub fn check<S: MailEdit>(store: &mut S, other: &str, mut there: impl FnMut(&mut
     assert_eq!((paths(store), lies_in(store, &hello)), (folders, places));
     assert!(there(store).is_empty());
 
+    // its own mailbox is not another one
+    assert_eq!(
+        kind(store.hand_to(&hello, OWNER, &strings(&["a"]))),
+        ErrorKind::NotAllowed
+    );
+
     // a mailbox that is not of this sign-in
     assert!(
         store
@@ -249,6 +255,11 @@ pub fn check<S: MailEdit>(store: &mut S, other: &str, mut there: impl FnMut(&mut
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].handle, handed.handle);
     assert_eq!(held[0].message.subject, "Quote for the parts");
+    // the copy is a mail of the other account, with ids of that account
+    let mine = store.get(&quote).expect("the mail").message;
+    assert_ne!(held[0].message.id, mine.id);
+    assert_ne!(held[0].message.owner, mine.owner);
+    assert_ne!(held[0].message.thread, mine.thread);
     let again = store
         .hand_to(&quote, other, &path)
         .expect("handed over again");
@@ -256,17 +267,29 @@ pub fn check<S: MailEdit>(store: &mut S, other: &str, mut there: impl FnMut(&mut
     assert_eq!(again.handle, handed.handle);
     assert_eq!(there(store).len(), 1);
 
-    // the way back: into the inbox is out of the trash; handing over again copies nothing
-    assert_eq!(
-        store.in_inbox(&quote, true).expect("back"),
-        Outcome::Changed
+    // what lies in the trash is left there: neither filed nor brought back, and no folder is made
+    let folders = paths(store);
+    for refused in [
+        kind(store.file(&quote, &strings(&["Never"]))),
+        kind(store.in_inbox(&quote, true)),
+        kind(store.in_inbox(&quote, false)),
+    ] {
+        assert_eq!(refused, ErrorKind::Discarded);
+    }
+    assert_eq!(lies_in(store, &quote), [trash.as_str()]);
+    assert_eq!(paths(store), folders);
+
+    // every mail, junk and trash too, and a state from which nothing is missing
+    let whole = store.rescan().expect("all");
+    assert_eq!(whole.handles.len(), all);
+    assert!(whole.handles.contains(&quote));
+    assert!(
+        store
+            .arrivals(Some(&whole.state))
+            .expect("none")
+            .handles
+            .is_empty()
     );
-    assert_eq!(lies_in(store, &quote), [inbox.as_str()]);
-    let third = store
-        .hand_to(&quote, other, &path)
-        .expect("handed over once more");
-    assert_eq!((third.copied, third.trashed), (false, true));
-    assert_eq!(there(store).len(), 1);
 
     let lost = "zzzzzzzz";
     let some = strings(&["a"]);

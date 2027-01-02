@@ -13,7 +13,16 @@ use crate::{Error, ErrorKind, Folder, FolderRole, MailStore, Result};
 /// * Run again, it changes nothing the second time, and says so.
 /// * No operation deletes a mail.
 /// * One that fails leaves the mail where it was; what it had already done (a folder made, a copy in
-///   the other mailbox) is found and used by the next run.
+///   the other mailbox) is found and used by the next run. Except [`ErrorKind::Unclear`]: the answer
+///   to a change got lost, and looking once did not show it made, so it may or may not be.
+/// * A change is made only if the mailbox is still as it was when the change was decided on, and
+///   decided again if not ([`ErrorKind::Contended`] after a few times).
+///
+/// Run **one program at a time** on a mailbox. Without that, the last rule still holds for every
+/// single change, and [`MailEdit::hand_to`] looks at the copy once more after it has put the original
+/// into the trash, so that the same mail handed over from both sides at once stays in one of them.
+/// Not promised: that a copy thrown away after that look is noticed, or that two programs make only
+/// one copy on a server that does not refuse a change to a mailbox that has moved on.
 ///
 /// A `handle` is a [`Hit::handle`](crate::Hit::handle), never a stable id: copies of one mail share
 /// their id, and a change has to hit one of them.
@@ -30,20 +39,27 @@ pub trait MailEdit: MailStore {
     /// Changed means any change, also a move, a mark and what this program did itself. Mails that are
     /// gone are not listed, and a listed one may be gone by the time it is read
     /// ([`ErrorKind::NoMessage`]). A state the store no longer knows is [`ErrorKind::UnknownState`]:
-    /// take the state now and look through the mailbox, because what changed cannot be told.
+    /// [`MailEdit::rescan`], because what changed cannot be told.
     fn arrivals(&mut self, since: Option<&str>) -> Result<Arrivals>;
+
+    /// Every mail of the mailbox, junk and trash too, and the state to ask [`MailEdit::arrivals`]
+    /// from: what to do after [`ErrorKind::UnknownState`], and the first time. It is read again
+    /// from the start when the mailbox changes while it is read ([`ErrorKind::Contended`] after a
+    /// few times).
+    fn rescan(&mut self) -> Result<Arrivals>;
 
     /// The mail exactly as the store holds it.
     fn original(&mut self, handle: &str) -> Result<Original>;
 
-    /// Puts the mail into the folder too; it stays where it was.
+    /// Puts the mail into the folder too; it stays where it was. A mail that lies in the trash or
+    /// junk is left as it is ([`ErrorKind::Discarded`]).
     fn file(&mut self, handle: &str, path: &[String]) -> Result<Filed>;
 
     /// Puts the mail into the inbox, or takes it out.
     ///
-    /// Out is refused ([`ErrorKind::NotAllowed`]) unless the mail also lies in a folder that keeps it:
-    /// any other than the trash and junk, which the server empties. For the same reason a mail brought
-    /// into the inbox leaves the trash and junk.
+    /// Out is refused ([`ErrorKind::NotAllowed`]) unless the mail also lies in another folder. A mail
+    /// that lies in the trash or junk, whatever else it lies in, is left as it is
+    /// ([`ErrorKind::Discarded`]): the server empties those, and takes the whole mail with it.
     fn in_inbox(&mut self, handle: &str, inside: bool) -> Result<Outcome>;
 
     /// Marks the mail read or unread.
@@ -53,12 +69,16 @@ pub trait MailEdit: MailStore {
     /// this mail). [`Query::notify`] finds the marked ones.
     fn notify(&mut self, handle: &str, wanted: bool) -> Result<Outcome>;
 
-    /// Moves the mail to another mailbox of the same sign-in, named as its account: copies it into the
-    /// folder `path` there, and only when the copy there has the same SHA-256 puts the original into
-    /// the trash of this one. Anything else leaves the original as it is.
+    /// Moves the mail to another mailbox of the same sign-in, named as its account: makes sure a
+    /// copy is in the folder `path` there, and only when the copy has the same SHA-256 puts the
+    /// original into the trash of this one. Anything else leaves the original where it is.
     ///
-    /// A mail that is there already, byte for byte, is not copied again, whatever folder it lies in
-    /// (the trash and junk apart).
+    /// A mail that is there already, byte for byte and with the same time of receipt, is not copied
+    /// again. A copy that lies in the trash or junk, or is marked `$deleted`, is none: the server
+    /// removes it. `$deleted` is not copied.
+    ///
+    /// A server that stores other bytes than it is given makes this [`ErrorKind::Altered`]: the
+    /// changed copy is put into the trash there, and trying again would only make another one.
     fn hand_to(&mut self, handle: &str, other: &str, path: &[String]) -> Result<Handed>;
 }
 

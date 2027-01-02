@@ -3,6 +3,7 @@
 
 mod edit;
 mod fill;
+mod front;
 mod memory;
 mod repairs;
 mod server;

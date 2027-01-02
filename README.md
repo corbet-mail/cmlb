@@ -21,12 +21,12 @@ The first run prints the state of the mailbox. `cargo run --example arrivals -- 
 
 ## Where a mail was sent, and who proved its sender
 
-Both are read from header lines, and only from lines our own servers wrote: they stand above everything that came with the mail.
+Both are read from header lines, and only from lines our own servers wrote.
 
-- `sent_to` is the topmost `Delivered-To`. A server that delivers `shop+blue@` to the account `shop@` may put only the account there and the address as given in `X-Original-To` directly above (Stalwart does): then that one counts, as its tags say the folder.
-- `proof` is the topmost `ARC-Authentication-Results`, and only if it carries the id of the entrance. `dmarc=pass` proves the domain of `From`; else a `dkim=pass` or `spf=pass` for that domain, or for one above it in the same organisation (public suffix list), does. Anything else, and more than one `From`, is `Failed`; no setting or no such note is `Unknown`.
+- `sent_to` is read above the first `Received` line, where only the server that keeps the mail writes: `X-Original-To`, else `Delivered-To`. A server that delivers `shop+blue@` to the account `shop@` may put only the account into `Delivered-To` (Stalwart does), and the tags of the address say the folder. A mail without a `Received` line tells nothing.
+- `proof` is the topmost `ARC-Authentication-Results`, and only if it carries the id of the entrance. It is read whole by its grammar (RFC 8601, ARC instance 1 to 50); one that cannot be, or reads two ways, is `Unknown`. `dmarc=pass` with `header.from` equal to the domain of `From` proves it; else a `dkim=pass` by `header.d`, or a `spf=pass` by `smtp.mailfrom`, for that domain or one above it in the same organisation (public suffix list). A `dmarc=fail`, anything else, and more than one `From` is `Failed`; no setting or no such note is `Unknown`.
 
-The entrance has to write its note on every mail, and no mail may reach the mailbox past it. Otherwise a line the sender wrote would be the topmost one.
+The entrance has to write its `Received` line and its note on every mail, and no mail may reach the mailbox past it. Otherwise a line the sender wrote would be the topmost one.
 
 ## Use
 
@@ -52,27 +52,41 @@ A reply is a message of the owner, not a forward, a draft or an automatic answer
 | `MailEdit` | Does |
 |---|---|
 | `arrivals(since)` | the mails that came or changed since a state, and the state now; `None`: only the state |
+| `rescan()` | every mail, junk and trash too, and the state to go on from |
 | `original(handle)` | the mail's bytes as the store holds them, with their SHA-256 |
 | `file(handle, path)` | puts the mail into that folder too, making missing levels; `Ebay` serves `ebay` |
 | `in_inbox(handle, bool)` | into or out of the inbox |
 | `seen(handle, bool)` | read or unread |
-| `notify(handle, bool)` | sets or takes away `$notify` (RFC 9979: a client should show a notification); `Query { notify: true, unread: true, .. }` asks for what there is to notify of, and `Message.flags` holds the mark as `notify` |
-| `hand_to(handle, other mailbox, path)` | copies into another mailbox of the same sign-in, compares the SHA-256 there, and only then puts the original into the trash |
+| `notify(handle, bool)` | sets or takes away `$notify` (RFC 9979: a client should show a notification); `Query { notify: true, unread: true, .. }` asks for what there is to notify of |
+| `hand_to(handle, other mailbox, path)` | makes sure a copy is in that folder of another mailbox of the same sign-in, checks its SHA-256, and only then puts the original into the trash |
 
-Done twice, each changes nothing the second time and says so; none deletes a mail. A mail is never left only in the trash or junk by `file` or `in_inbox`, because the server empties those: filing there is refused, taking it out of the inbox is refused when nothing else keeps it, and bringing it into the inbox takes it out of them. Changes take a `Hit::handle`, not an id, which copies of a mail share.
+Changes take a `Hit::handle`, not an id, which copies of a mail share.
 
 ```rust
+use cmlb::{ErrorKind, Jmap, MailEdit, MailStore};
+
 let mut store = Jmap::connect_for_editing(&login, "one@example.org")?.with_entrance("mx.example.org");
-let came = store.arrivals(Some(&state))?;          // keep came.state for the next time
+let came = match store.arrivals(Some(&state)) {
+    Err(e) if e.kind() == ErrorKind::UnknownState => store.rescan()?,
+    other => other?,
+};
 for handle in &came.handles {
     store.file(handle, &["Shops".into(), "Blue".into()])?;
     store.in_inbox(handle, false)?;
-}
+}                                                  // then keep came.state for the next time
 ```
 
-`ErrorKind::UnknownState` from `arrivals` means the server no longer knows the state: ask with `None` and read the mailbox.
+### What is promised
 
-In the stand-in a test can let a mail come in (`arrive`), add another mailbox (`add_mailbox`) and lose the history of changes (`forget_changes`).
+- Done twice, each operation changes nothing the second time and says so; none deletes a mail.
+- The trash and junk are emptied by the server, whole mails at a time. So nothing is filed there, a mail that lies there is not moved about (`Discarded`), and a copy that also lies there, or is marked `$deleted`, is no copy.
+- A change is made only if the mailbox is still as it was when the change was decided on (`ifInState`), and decided again if not; after a few times, `Contended`.
+- A change whose answer got lost is looked up once. If it does not show, the error is `Unclear`: it may or may not have been made.
+- `hand_to` reads the original against the server's own digest (or twice), and looks at the copy once more after the original has gone to the trash; if the copy is not safe, the original is taken back. A server that stores other bytes than it is given (Stalwart 1.4 makes CRLF of a bare LF) makes it `Altered`: the changed copy goes to the trash there; do not try again.
+
+Run **one program at a time** on a mailbox. Without that, the promises above still hold for each single change, and the same mail handed over from both sides at once stays in one of them. Not promised: that a copy thrown away after that last look is noticed, nor what happens when somebody moves or renames folders (into the trash, say) during a change.
+
+In the stand-in a test can let a mail come in (`arrive`), add another mailbox (`add_mailbox`), name the account (`named`) and lose the history of changes (`forget_changes`).
 
 ## Ids
 
@@ -99,7 +113,7 @@ A mail is marked as read in part (`partly`) when a script, style or title is nev
 - JMAP has no grouping: a count reads a few properties of every match; a count and the filter on list mail say how many messages they read (`looked_at`).
 - Finding a message by its stable id the first time reads the `Message-ID` of every message.
 - The server's text index follows a write a little later: very new mail may be missing from a search by words or addresses.
-- `hand_to` uploads the mail and imports it, because Stalwart refuses to `Email/copy` a mail whose `Message-ID` the other mailbox holds, whatever its bytes and even from its trash. A mail over the server's upload limit is not handed over and stays.
+- `hand_to` uploads the mail and imports it, because Stalwart refuses to `Email/copy` a mail whose `Message-ID` the other mailbox holds, whatever its bytes and even from its trash. A mail over the server's upload limit cannot be copied, so it stays unless the other mailbox already has it.
 
 ## Tests
 

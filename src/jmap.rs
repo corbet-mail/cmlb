@@ -5,7 +5,7 @@
 //! sorts and counts; a search is one request. JMAP has no grouping: counting by sender or domain reads the
 //! `From` of every matching message, several thousand per request.
 
-use crate::memory::{discarded, is_folder, notify_mark};
+use crate::memory::{discarded, is_folder};
 use crate::note;
 use crate::text::{names_address, read_html};
 use crate::*;
@@ -15,6 +15,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod edit;
+mod hand;
 
 const USING: &[&str] = &[capability::CORE, capability::MAIL];
 /// The most of one body part the server is asked for.
@@ -424,15 +425,11 @@ impl Jmap {
             .into_iter()
             .flatten()
             .filter_map(|(k, val)| {
-                if val != true {
-                    return None;
-                }
-                if k == "$notify" {
-                    return Some(notify_mark());
-                }
-                let known = serde_json::from_value::<Flag>(json!(k.strip_prefix('$')?));
-                known.ok().map(Into::into)
+                (val == true)
+                    .then(|| serde_json::from_value::<Flag>(json!(k.strip_prefix('$')?)).ok())
+                    .flatten()
             })
+            .map(Into::into)
             .collect();
         let list_id = v[LIST_ID].as_str().map(|s| s.trim().to_owned());
         let unsubscribe = !v[UNSUBSCRIBE].is_null();
@@ -534,12 +531,34 @@ impl Jmap {
 
     /// The handle of a key. An id cannot be turned back: the first time, the `Message-ID` of every message
     /// is read and the id of each computed.
+    /// Whether the server has a mail of this id.
+    fn is_handle(&self, key: &str) -> Result<bool> {
+        let args = self.args(json!({"ids": [key], "properties": ["id"]}));
+        let answer = self
+            .client
+            .call(USING, &[Call::new("Email/get", args, "g")])
+            .map_err(failed)?
+            .swap_remove(0)
+            .into_result();
+        match answer {
+            Ok(answer) => Ok(answer["list"].as_array().is_some_and(|l| !l.is_empty())),
+            // what is no id of this server at all
+            Err(cmll::Error::Method(e)) if e.kind == "invalidArguments" => Ok(false),
+            Err(e) => Err(failed(e)),
+        }
+    }
+
     fn handle(&mut self, key: &str) -> Result<String> {
         if cml::convention::id::AnyId::parse(key).is_err() {
             return Ok(key.to_owned());
         }
         if let Some(h) = self.known.get(key) {
             return Ok(h.clone());
+        }
+        // a server's own id may look like one of ours (a UUID is a legal JMAP id): asked for first
+        if self.is_handle(key)? {
+            self.known.insert(key.to_owned(), key.to_owned());
+            return Ok(key.to_owned());
         }
         let name = self.name.clone();
         let mut found = None;

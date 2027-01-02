@@ -7,13 +7,12 @@
 use crate::text::names_address;
 use crate::*;
 use cml::convention::id::Id;
-use cml::convention::page::Open;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 mod edit;
 
 /// One message and what a [`Message`] does not carry.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Stored {
     pub message: Message,
     pub handle: String,
@@ -25,8 +24,10 @@ pub struct Stored {
     pub undated: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Memory {
+    /// The account's name, which its ids are made of; see [`Memory::named`].
+    name: String,
     folders: Vec<Folder>,
     /// Newest first.
     mail: Vec<Stored>,
@@ -68,12 +69,8 @@ fn flag(m: &Message, f: Flag) -> bool {
     m.flags.iter().any(|x| x.known() == Some(&f))
 }
 
-/// `$notify` as a mark of a message. `cml` has no name of its own for it yet, so it comes out as
-/// one it does not know, `notify`; once it does, as that.
-pub(crate) fn notify_mark() -> Open<Flag> {
-    serde_json::from_value(serde_json::json!("notify"))
-        .unwrap_or_else(|_| Open::Unknown("notify".into()))
-}
+/// The name, among the marks `cml` does not know, of `$deleted`.
+const DELETED: &str = "deleted";
 
 fn listed(m: &Message) -> bool {
     m.list.as_ref().is_some_and(|l| l.list_id.is_some())
@@ -196,7 +193,7 @@ impl Memory {
                 .is_none_or(|o| o.iter().any(|f| m.folders.contains(f)))
                 && !m.folders.iter().all(|f| left_out.contains(f))
                 && !(q.unread && flag(m, Flag::Seen))
-                && (!q.notify || m.flags.contains(&notify_mark()))
+                && (!q.notify || flag(m, Flag::Notify))
                 && !(q.unanswered && flag(m, Flag::Answered))
                 && !(q.attachment && m.attachments.is_empty())
                 && q.lists.is_none_or(|only| only == listed(m))
@@ -263,7 +260,7 @@ impl MailStore for Memory {
                 .take(limit)
                 .map(|s| self.hit(s))
                 .collect(),
-            state: self.mail.len().to_string(),
+            state: self.state(),
             changed: false,
             undated,
             looked_at: 0,
@@ -312,7 +309,7 @@ impl MailStore for Memory {
         Ok(Counted {
             total,
             groups: groups.ordered(by),
-            state: self.mail.len().to_string(),
+            state: self.state(),
             changed: false,
             undated,
             looked_at: 0,
